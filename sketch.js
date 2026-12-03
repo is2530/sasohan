@@ -1,6 +1,28 @@
+const DESIGN_WIDTH = 600;
+const DESIGN_HEIGHT = 400;
+const paintMarks = [];
+let sceneScale = 1;
+
 function setup() {
-  createCanvas(600, 400);
+  createCanvas(windowWidth, windowHeight);
+  noLoop();
+  renderScene();
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+  renderScene();
+}
+
+function renderScene() {
+  sceneScale = max(width / DESIGN_WIDTH, height / DESIGN_HEIGHT);
+  const offsetX = (width - DESIGN_WIDTH * sceneScale) / 2;
+  const offsetY = (height - DESIGN_HEIGHT * sceneScale) / 2;
+
   background(184, 39, 21);
+  push();
+  translate(offsetX, offsetY);
+  scale(sceneScale);
   fill("yellow");
   rect(300, 50, 10);
   fill("yellow");
@@ -65,9 +87,19 @@ function setup() {
   rect(300, 80, 30);
   fill(255, 232, 170);
   rect(0, 350, 600, 200);
+  pop();
+
+  for (const mark of paintMarks) {
+    fill(mark.color);
+    circle(mark.x * width, mark.y * height, 10 * sceneScale);
+  }
 }
 
 function mousePressed() {
-  fill(random(255), random(255), random(255));
-  circle(mouseX, mouseY, 10);
+  paintMarks.push({
+    x: mouseX / width,
+    y: mouseY / height,
+    color: color(random(255), random(255), random(255)),
+  });
+  renderScene();
 }
