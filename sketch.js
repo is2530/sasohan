@@ -1,5 +1,7 @@
 const DESIGN_WIDTH = 600;
 const DESIGN_HEIGHT = 400;
+const TREE_LEFT = 210;
+const TREE_RIGHT = 415;
 const paintMarks = [];
 let sceneScale = 1;
 
@@ -16,7 +18,8 @@ function windowResized() {
 
 function renderScene() {
   sceneScale = max(width / DESIGN_WIDTH, height / DESIGN_HEIGHT);
-  const offsetX = (width - DESIGN_WIDTH * sceneScale) / 2;
+  sceneScale = min(sceneScale, (width * 0.9) / (TREE_RIGHT - TREE_LEFT));
+  const offsetX = width / 2 - ((TREE_LEFT + TREE_RIGHT) / 2) * sceneScale;
   const offsetY = (height - DESIGN_HEIGHT * sceneScale) / 2;
 
   background(184, 39, 21);
@@ -86,7 +89,7 @@ function renderScene() {
   fill(0, 170, 74);
   rect(300, 80, 30);
   fill(255, 232, 170);
-  rect(0, 350, 600, 200);
+  rect(-100, 350, 800, 200);
   pop();
 
   for (const mark of paintMarks) {
