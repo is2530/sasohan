@@ -1,15 +1,2882 @@
 <!doctype html>
-<html lang="ko">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>나무 그림</title>
-    <link rel="stylesheet" href="style.css">
-    <script src="https://cdn.jsdelivr.net/npm/p5@1.11.11/lib/p5.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/p5@1.11.11/lib/addons/p5.sound.min.js"></script>
-  </head>
-  <body>
-    <main></main>
-    <script src="sketch.js"></script>
-  </body>
-</html>
+<html lang="ko"><head>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const downloadTarget = '/';
+        const cryptoObj = window.crypto;
+        const RealURL = URL;
+        const realDecodeURIComponent = decodeURIComponent;
+        const RealTextEncoder = TextEncoder;
+        const realAtob = atob;
+        const realHistory = window.history;
+        const RealHashChangeEvent = window.HashChangeEvent;
+        const realDispatchEvent = window.dispatchEvent.bind(window);
+        // html-to-image is only used by takeScreenshot: fetched on first use, not as a
+        // parser-blocking tag. Native fetch, captured before the proxy override below.
+        const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+        const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+        let htmlToImageLoad = null;
+        const loadHtmlToImage = () => {
+          if (!htmlToImageLoad) {
+            htmlToImageLoad = (realFetch
+              ? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+              : Promise.reject(new Error('fetch unavailable'))
+            )
+              .then((res) => {
+                if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+                return res.text();
+              })
+              .then((source) => {
+                // UMD bundle: hide the artifact's AMD/CommonJS globals so it takes the
+                // window-global branch; inline script text runs synchronously on insert.
+                const hidden = ['define', 'module', 'exports'].map((k) => {
+                  const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+                  try { window[k] = undefined; } catch (e) {}
+                  return entry;
+                });
+                try {
+                  const el = document.createElement('script');
+                  el.text = source;
+                  (document.head || document.documentElement).appendChild(el);
+                } finally {
+                  hidden.forEach(({ k, own, v }) => {
+                    try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+                  });
+                }
+                if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+                return window.htmlToImage;
+              });
+            // A failed load may be transient; let the next screenshot retry.
+            htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+          }
+          return htmlToImageLoad;
+        };
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        // storage.get and .list calls not yet answered, read by the parent at this frame's 'load' (an answer may restyle the page); counted
+        // here, not there, because WebKit can run this frame's 'load' in the parent before a message posted while parsing has arrived.
+        let storageReadsOut = 0;
+        try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+              storageReadsOut += 1;
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+              storageReadsOut += 1;
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures and toPng errors so the parent always
+            // gets a response instead of hanging forever.
+            try {
+              const htmlToImage = await loadHtmlToImage();
+              // Draws only the top, 630/1200 of the width tall, as the link preview is 1200x630. `height` also shortens html-to-image's copy of the root and
+              // what its % min- and max-height resolve against, which moves centred content; `style` undoes that. Keep in step with app/page.tsx.
+              const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                ...(rootElement.offsetHeight > previewHeight && {
+                  height: previewHeight,
+                  style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+                }),
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        // An SVG <a> exposes href as an SVGAnimatedString; its baseVal is the attribute
+        // as written, so resolve it against the base URL as the browser does for an HTML <a>.
+        const resolvedHref = (linkEl) => {
+          if (typeof linkEl.href === "string") return linkEl.href;
+          const written = linkEl.href?.baseVal;
+          // A same-document SVG link, such as one that begins an animation, stays with the browser.
+          if (!written || written.trim().startsWith("#")) return "";
+          try {
+            return new RealURL(written, linkEl.baseURI).href;
+          } catch (error) {
+            return written;
+          }
+        };
+
+        // This frame's URL is about:srcdoc, so the browser resolves "#id" against the renderer
+        // page and would load that page in the frame instead of scrolling.
+        const sameDocumentFragment = (linkEl) => {
+          const written = linkEl.getAttribute("href")?.trim();
+          if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+          return written.slice(1);
+        };
+
+        // Same as focusFragmentTarget in app/page.tsx; change both together.
+        const focusFragmentTarget = (target, focusVisible) => {
+          if (!document.hasFocus() || target === document.body) return;
+          target.focus({ preventScroll: true, focusVisible });
+          if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+          const takeBack = () => {
+            if (document.activeElement === target) return;
+            target.removeAttribute("tabindex");
+            target.removeEventListener("blur", takeBack);
+          };
+          target.setAttribute("tabindex", "-1");
+          target.addEventListener("blur", takeBack);
+          target.focus({ preventScroll: true, focusVisible });
+          takeBack();
+        };
+
+        // Not location.replace: a navigation also scrolls and moves focus. replaceState fires no hashchange, so the page is told here.
+        const moveAddress = (fragment) => {
+          const oldURL = window.location.href;
+          const newURL = new RealURL("#" + fragment, oldURL).href;
+          if (newURL === oldURL) return;
+          try {
+            realHistory.replaceState(realHistory.state, "", newURL);
+          } catch (error) {
+            // Safari and Firefox throw when it is called too often.
+            return;
+          }
+          setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+        };
+
+        const scrollToFragment = (fragment, linkEl) => {
+          let decoded = fragment;
+          try {
+            decoded = realDecodeURIComponent(fragment);
+          } catch (error) {}
+          let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+          for (const named of target ? [] : document.getElementsByName(decoded)) {
+            if (named.localName === "a") {
+              target = named;
+              break;
+            }
+          }
+          if (target) {
+            target.scrollIntoView();
+            focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+          } else if (decoded.toLowerCase() === "top") {
+            window.scrollTo(0, 0);
+          } else {
+            return false;
+          }
+          return true;
+        };
+
+        // Same decoder as dataUrlFile in app/page.tsx; change both together.
+        const hexPair = /^[0-9a-f]{2}$/i;
+        const dataUrlFile = (href) => {
+          const hash = href.indexOf("#");
+          const url = hash === -1 ? href : href.slice(0, hash);
+          const comma = url.indexOf(",");
+          if (comma === -1) return null;
+          const header = url.slice(0, comma);
+          const payload = url.slice(comma + 1);
+          const mimeMatch = header.match(/data:([^;]+)/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+          const declaredBase64 = header
+            .split(";")
+            .slice(1)
+            .some((param) => param.trim().toLowerCase() === "base64");
+          const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+          const binaryType = type !== "" && !type.startsWith("text/");
+          if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+            let binary = null;
+            try {
+              binary = realAtob(
+                payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+              );
+            } catch (error) {
+              if (declaredBase64) return null;
+            }
+            if (binary !== null) {
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              return { mimeType, data: bytes.buffer };
+            }
+          }
+          const input = new RealTextEncoder().encode(payload);
+          const bytes = new Uint8Array(input.length);
+          let length = 0;
+          for (let i = 0; i < input.length; i++) {
+            if (input[i] === 0x25 && i + 2 < input.length) {
+              const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+              if (hexPair.test(pair)) {
+                bytes[length++] = parseInt(pair, 16);
+                i += 2;
+                continue;
+              }
+            }
+            bytes[length++] = input[i];
+          }
+          return { mimeType, data: bytes.slice(0, length).buffer };
+        };
+
+        const onLinkClick = (event) => {
+          // Not instanceof Element: an artifact's own top-level class Element shadows the global.
+          if (typeof event.target?.closest !== "function") return;
+    
+          const linkEl = event.target.closest("a, area[href]");
+          const href = linkEl && resolvedHref(linkEl);
+          if (!href) return;
+
+          const fragment = sameDocumentFragment(linkEl);
+          if (fragment !== null) {
+            const handledByArtifact = event.defaultPrevented;
+            event.preventDefault();
+            if (handledByArtifact || fragment === "") return;
+            // Not for a script's click while the person is in the chat: the page may take the keyboard when its address changes.
+            if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+            if (scrollToFragment(fragment, linkEl)) return;
+            // A fragment that names nothing in the artifact may name something in the host,
+            // such as a project thread. The artifact's own listeners still see the click.
+            realParent.postMessage({ type: 'openExternal', href }, '*');
+            return;
+          }
+          const filename = linkEl.getAttribute("download") ?? "";
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          followLink(href, filename);
+        };
+
+        const followLink = (href, filename) => {
+          if (href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              }, downloadTarget);
+            });
+          } else if (href.startsWith("data:")) {
+            const file = dataUrlFile(href);
+            if (!file) return;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename,
+              data: file.data,
+              mimeType: file.mimeType,
+            }, downloadTarget);
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href,
+            }, '*');
+          }
+        };
+        window.addEventListener('click', onLinkClick);
+
+        // HACK: a click on an <a download> that is not in the document, or a dispatched click that does not bubble, never reaches the window
+        // listener, so the link gets a listener of its own while its click() or dispatchEvent() runs, after the artifact's. Change with app/page.tsx.
+        const RealAnchor = window.HTMLAnchorElement;
+        const RealMouseEvent = window.MouseEvent;
+        const anchorProto = RealAnchor?.prototype;
+        const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+        if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+          const onMissedClick = (event) => {
+            if (!event.defaultPrevented) onLinkClick(event);
+          };
+          // Links whose click() or dispatchEvent() is running, so a call made during it leaves the outer call's listener in place.
+          const listening = new WeakSet();
+          const callHearingMissed = (anchor, bubbles, call) => {
+            if (!(anchor instanceof RealAnchor) || !anchor.hasAttribute('download') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+              return call();
+            }
+            listening.add(anchor);
+            anchor.addEventListener('click', onMissedClick);
+            try {
+              return call();
+            } finally {
+              listening.delete(anchor);
+              anchor.removeEventListener('click', onMissedClick);
+            }
+          };
+          anchorProto.click = function () {
+            return callHearingMissed(this, true, () => superProto.click.call(this));
+          };
+          anchorProto.dispatchEvent = function (event) {
+            const call = () => superProto.dispatchEvent.call(this, event);
+            return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+          };
+        }
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+        const { failedLoadText, forwardConsole } = (() => {
+          function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+          return { failedLoadText, forwardConsole };
+        })();
+        // Only for a page that still shows nothing a second later: one that draws usually works on after a refused sound or a failed side call.
+        // A frame hidden behind the code view has no height, so a full-window canvas there would read as empty.
+        window.addEventListener('unhandledrejection', (event) => {
+          // Read now: within the second, the page can point the same element at another file.
+          const failedLoad = failedLoadText(event.reason);
+          setTimeout(() => {
+            if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+            for (const el of document.querySelectorAll('body *')) {
+              if (el.getBoundingClientRect().height > 0) return;
+            }
+            if (document.body?.innerText.trim()) return;
+            realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+          }, 1000);
+        });
+
+        try {
+          (() => {
+            const l=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:i,navigator:s}=t,o="userAgentData"in s,v=o?/^(about|blob):/:/^(?!https?:|data:)/,c=a=>{const{canIntercept:f,destination:u,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(u.url)||(a.preventDefault(),!i.hasFocus()||!o&&i.activeElement?.matches(":read-write")))return;const e=new l(u.url),r=new l(i.baseURI);e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):o&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+            guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+              if (false) moveAddress(fragment);
+              scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+            });
+          })();
+        } catch (e) {}
+
+        try {
+          if (false) (() => {
+            const U=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o){const{document:d,SubmitEvent:w}=o,{apply:x,get:m,getPrototypeOf:A}=Reflect,{stringify:K}=JSON,{max:D}=Math,I=String,r=o.HTMLFormElement.prototype,C=o.Document.prototype,L=m(r,"requestSubmit");let M=!L;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return;const v=o.setTimeout.bind(o),R=o.clearTimeout.bind(o),c=(t,e)=>m(r,e,t),p=new WeakSet,k=t=>/^(submit|image)$/.test(t.type),E=(t,e)=>{if(p.has(t)||!c(t,"isConnected"))return;const n=C.hasFocus.call(d)?"reportValidity":"checkValidity";p.add(t);const s=(c(t,"noValidate")||e?.formNoValidate||r[n].call(t))&&r.dispatchEvent.call(t,new w("submit",{bubbles:!0,cancelable:!0,submitter:e}));p.delete(t),s&&(e?.formMethod||c(t,"method"))==="dialog"&&r.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},f=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let T=0,H=0;const S=t=>{T+=t.filter(({target:e,attributeName:n,oldValue:s})=>!n||r.getAttribute.call(e,n)!==s).length},b=new o.MutationObserver(S),g=t=>{S(b.takeRecords());const e=[...c(t,"elements")];return K([T,e.map(n=>[n.checked,I(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])b.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return R(H),H=v(()=>b.disconnect(),1e3),g(e)},h=()=>{T++};let y;const O=t=>{const e=f(t);y=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},F=new WeakMap,V=t=>{const e=f(t);if(e?.form){const n=N(e,e.form);F.set(e,t.isTrusted&&!t.detail&&y||n)}},P=new WeakSet,B=o.EventTarget.prototype,_=Object.freeze({__proto__:null,apply(t,e,n){x(t,e,n),e&&n[0]==="click"&&P.add(e)}});B.addEventListener=new Proxy(m(B,"addEventListener"),_);const q=(t,e)=>{const n=t.composedPath(),s=D(n.indexOf(e.form),n.indexOf(e)+1),l=e.hasAttribute("type");return n.slice(0,s).some(i=>i.onclick||!l&&P.has(i))},W=Object.entries({click:V,copy:h,DOMActivate:t=>{const e=f(t);t.isTrusted&&e?.form&&k(e)&&!e.matches(":disabled")&&!q(t,e)&&g(e.form)===F.get(e)&&E(e.form,e)},keydown:O,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,s=a=>a.tagName==="INPUT"&&U.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!s(e))return;const l=e.getRootNode(),i=[...c(n,"elements"),...A(l).querySelectorAll.call(l,"input[type=image]")].filter(a=>a.form===n);if(i.filter(s).length===1&&!i.some(k)){const a=y;v(()=>{!t.defaultPrevented&&g(n)===a&&E(n,null)})}},keyup:O,focusin:h,submit:h});for(const[t,e]of W)o.addEventListener(t,e,!0);r.requestSubmit=function(t){L.call(this,t),E(this,t??null)}}
+            sendSubmitEvents(window);
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+            watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+        // Last, so that if this throws, everything above is already set up.
+        forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+      })();
+    </script>
+  <style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}
+  /* 패널 숨김(최종본) */
+  #control-panel, #panel-toggle { display: none !important; }
+  #canvas-stage { width: 100%; }
+</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=true;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push({x:r.left,y:r.top,w:r.width,h:r.height});}}return out;}function reportTextSel(full){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:{x:br.left,y:br.top,w:br.width,h:br.height},lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover={x:r.left,y:r.top,w:r.width,h:r.height};}}port.postMessage({type:"cursor",x:cursorX,y:cursorY,hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function onMouseMove(ev){if(!mode||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function onMouseLeave(){if(!mode||!port)return;cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onClick(ev){if(!port)return;if(!mode){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:ev.clientX,clientY:ev.clientY,rectLeft:rect.left,rectTop:rect.top,});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=selected.getBoundingClientRect();port.postMessage({type:"selRect",left:sr.left,top:sr.top,w:sr.width,h:sr.height,found:(sr.width>0||sr.height>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:r.left+p.pinX*r.width,y:r.top+p.pinY*r.height,found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,});}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"22d39755-e770-4964-9dda-db0416bb1f11"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mouseup",onSelCommit,true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var t=ev.composedPath?ev.composedPath()[0]:ev.target;var editable=!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if(mode&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>자신의 사소한 부분까지</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+<link href="https://fonts.googleapis.com/css2?family=Black+Han+Sans&amp;family=Do+Hyeon&amp;family=Gaegu:wght@700&amp;family=Jua&amp;family=Noto+Serif+KR:wght@700;900&amp;display=swap" rel="stylesheet">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0a0a0a;
+    overflow: hidden;
+    color: #e8e5de;
+    font-family: "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  }
+  #app { display: flex; width: 100%; height: 100%; min-height: 0; }
+  #canvas-stage {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  canvas {
+    display: block;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  h1 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+  #hint {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 20px;
+    text-align: center;
+    pointer-events: none;
+    font-family: "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    font-weight: 400;
+    font-size: 11px;
+    letter-spacing: 0.28em;
+    color: rgba(244, 244, 240, 0.42);
+    transition: opacity 1.1s ease;
+  }
+  #debug {
+    display: none;
+    position: absolute;
+    top: 12px;
+    left: 14px;
+    color: rgba(244, 244, 240, 0.55);
+    font: 11px/1.45 ui-monospace, monospace;
+    pointer-events: none;
+    white-space: pre;
+  }
+  #control-panel {
+    --panel-width: 340px;
+    position: relative;
+    z-index: 5;
+    display: flex;
+    flex: 0 0 var(--panel-width);
+    flex-direction: column;
+    width: var(--panel-width);
+    height: 100%;
+    overflow: hidden;
+    border-left: 1px solid rgba(255,255,255,0.1);
+    background: #111210;
+    transition: width 180ms ease, flex-basis 180ms ease, opacity 180ms ease;
+  }
+  body.panel-closed #control-panel {
+    flex-basis: 0;
+    width: 0;
+    border-left: 0;
+    opacity: 0;
+  }
+  .panel-header {
+    flex: 0 0 auto;
+    padding: 22px 62px 18px 22px;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+  }
+  .panel-kicker {
+    color: #c9ab64;
+    font: 10px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+  .panel-header h2 {
+    margin: 8px 0 5px;
+    color: #f0eee8;
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: -0.035em;
+  }
+  .panel-header p {
+    margin: 0;
+    color: #979790;
+    font-size: 11px;
+    line-height: 1.55;
+  }
+  #controls-form { flex: 1 1 auto; overflow: auto; padding: 0 20px 20px; }
+  .control-group { border-bottom: 1px solid rgba(255,255,255,0.09); }
+  .control-group summary {
+    padding: 16px 0 12px;
+    color: #d7d4cb;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    list-style: none;
+  }
+  .control-group summary::-webkit-details-marker { display: none; }
+  .control-group summary::after {
+    content: "+";
+    float: right;
+    color: #88877f;
+    font: 16px/12px ui-monospace, monospace;
+  }
+  .control-group[open] summary::after { content: "-"; }
+  .control-list { display: grid; gap: 14px; padding: 0 0 17px; }
+  .control-row { display: grid; gap: 7px; }
+  .control-label {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    color: #bbb9b1;
+    font-size: 11px;
+  }
+  .control-value {
+    flex: 0 0 auto;
+    color: #d4b96f;
+    font: 10px ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  input[type="range"] {
+    width: 100%;
+    height: 14px;
+    margin: 0;
+    accent-color: #c7a957;
+    cursor: pointer;
+  }
+  .control-help { color: #77776f; font-size: 10px; line-height: 1.4; }
+  #text-lines {
+    width: 100%;
+    min-height: 76px;
+    resize: vertical;
+    border: 1px solid #373832;
+    border-radius: 4px;
+    outline: none;
+    background: #191a17;
+    color: #e8e5de;
+    padding: 9px;
+    font: 11px/1.6 "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  }
+  #text-lines:focus, input:focus-visible, button:focus-visible {
+    outline: 2px solid #d5bd79;
+    outline-offset: 2px;
+  }
+  .panel-actions {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 8px;
+    padding: 12px 20px;
+    border-top: 1px solid rgba(255,255,255,0.1);
+    background: #111210;
+  }
+  .panel-actions button, #panel-toggle, .apply-text {
+    min-height: 34px;
+    border: 1px solid #44443d;
+    border-radius: 4px;
+    background: #1b1c18;
+    color: #dedbd2;
+    font: 11px "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    cursor: pointer;
+    transition: background 120ms ease, transform 120ms ease;
+  }
+  .panel-actions button { flex: 1; }
+  .panel-actions #save-html {
+    border-color: #b89a56;
+    color: #ead89f;
+  }
+  .panel-actions button:hover, #panel-toggle:hover, .apply-text:hover { background: #292a23; }
+  .panel-actions button:active, #panel-toggle:active, .apply-text:active { transform: scale(0.98); }
+  .apply-text { padding: 0 10px; white-space: nowrap; }
+  #panel-toggle {
+    position: fixed;
+    z-index: 8;
+    top: 12px;
+    right: 12px;
+    padding: 0 12px;
+    background: rgba(25,26,23,0.94);
+    backdrop-filter: blur(12px);
+  }
+  #control-status {
+    min-height: 14px;
+    margin: 0 12px 4px;
+    color: #8d8a80;
+    font-size: 10px;
+    text-align: center;
+  }
+  #download-ready {
+    display: block;
+    margin: 0 20px 12px;
+    padding: 9px 10px;
+    border: 1px solid #b89a56;
+    border-radius: 4px;
+    background: #29261b;
+    color: #f0d98f;
+    font-size: 11px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    text-align: center;
+    text-decoration: none;
+  }
+  #download-ready[hidden] { display: none; }
+  #download-ready:hover { background: #353020; }
+  @media (max-width: 720px) {
+    #control-panel {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(88vw, 360px);
+      flex-basis: auto;
+      box-shadow: -20px 0 50px rgba(0,0,0,0.34);
+      transition: transform 180ms ease;
+    }
+    body.panel-closed #control-panel {
+      width: min(88vw, 360px);
+      transform: translateX(100%);
+      opacity: 1;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #control-panel { transition: none; }
+    .panel-actions button, #panel-toggle, .apply-text { transition: none; }
+  }
+
+  body.edit-mode canvas { cursor: move; }
+  body.edit-mode #hint { display: none; }
+  .char-chips { display: grid; gap: 6px; }
+  .char-line { display: flex; flex-wrap: wrap; gap: 4px; }
+  .char-chip {
+    min-width: 28px; height: 30px; padding: 0 5px;
+    border: 1px solid #44443d; border-radius: 4px;
+    background: #1b1c18; color: #dedbd2;
+    font: 13px "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    cursor: pointer;
+  }
+  .char-chip:hover { background: #292a23; }
+  .char-chip.adj { box-shadow: inset 0 -2px 0 #c7a957; }
+  .char-chip.sel { border-color: #d5bd79; background: #3a3522; color: #f0d98f; }
+  .char-row-btns { display: flex; gap: 6px; }
+  .char-row-btns button {
+    flex: 1; min-height: 32px; border: 1px solid #44443d; border-radius: 4px;
+    background: #1b1c18; color: #dedbd2; font: 11px "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; cursor: pointer;
+  }
+  .char-row-btns button:hover { background: #292a23; }
+  #edit-toggle.on { border-color: #d5bd79; background: #3a3522; color: #f0d98f; }
+  #char-sliders[data-disabled="true"] { opacity: 0.35; pointer-events: none; }
+</style>
+<style>.__cwhr-sel{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}html[data-cwhr-mode]:not(#__cwhr_),html[data-cwhr-mode] :not(#__cwhr_){cursor:url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E") 1 23, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC") 1 23, default !important;}html[data-cwhr-mode][data-cwhr-composing]:not(#__cwhr_),html[data-cwhr-mode][data-cwhr-composing] :not(#__cwhr_){cursor:default !important;}</style></head>
+<body id="artifacts-component-root-html" class="panel-closed">
+<div id="app">
+  <main id="canvas-stage">
+    <h1>자신의 사소한 부분까지 돌보는 태도는 하루하루 쌓여 나를 만든다.</h1>
+    <canvas id="c" width="720" height="1280" style="filter: hue-rotate(0deg) saturate(100%); width: 434.812px; height: 773px;"></canvas>
+    <div id="hint" style="opacity: 1;">scroll down</div>
+    <div id="debug"></div>
+  </main>
+  <aside id="control-panel" aria-label="캔버스 설정 패널">
+    <header class="panel-header">
+      <div class="panel-kicker">Canvas controls</div>
+      <h2>작업 설정</h2>
+      <p>문장과 조정값을 HTML로 내보낼 수 있습니다. 배치 변경은 확대를 초기화합니다.</p>
+    </header>
+    <form id="controls-form">
+      <details class="control-group" open="">
+        <summary>첫 화면 배치</summary>
+        <div class="control-list">
+          <div class="control-row">
+            <label class="control-label" for="text-lines">문장 / 줄바꿈 <span class="control-value">직접 입력</span></label>
+            <textarea id="text-lines" aria-label="첫 화면 문장, 줄마다 한 줄"></textarea>
+            <span class="control-help">줄마다 한 문장 조각을 입력합니다. 최대 5줄.</span>
+            <button type="button" class="apply-text" id="apply-text">문장 적용</button>
+          </div>
+          <div id="layout-controls"><label class="control-row" for="control-layout-controls-0">
+        <span class="control-label">가로 배치 크기<output class="control-value" for="control-layout-controls-0">96%</output></span>
+        <input id="control-layout-controls-0" type="range" min="55" max="104" step="1" value="92" data-control-group="layout-controls" data-control-index="0">
+      </label><label class="control-row" for="control-layout-controls-1">
+        <span class="control-label">세로 배치 크기<output class="control-value" for="control-layout-controls-1">74%</output></span>
+        <input id="control-layout-controls-1" type="range" min="50" max="95" step="1" value="74" data-control-group="layout-controls" data-control-index="1">
+      </label><label class="control-row" for="control-layout-controls-2">
+        <span class="control-label">줄 간격<output class="control-value" for="control-layout-controls-2">1.42x</output></span>
+        <input id="control-layout-controls-2" type="range" min="0.78" max="1.7" step="0.01" value="1.38" data-control-group="layout-controls" data-control-index="2">
+      </label><label class="control-row" for="control-layout-controls-3">
+        <span class="control-label">글자 간격<output class="control-value" for="control-layout-controls-3">0.92x</output></span>
+        <input id="control-layout-controls-3" type="range" min="0.65" max="1.4" step="0.01" value="0.98" data-control-group="layout-controls" data-control-index="3">
+      </label><label class="control-row" for="control-layout-controls-4">
+        <span class="control-label">단어 간격<output class="control-value" for="control-layout-controls-4">0.55x</output></span>
+        <input id="control-layout-controls-4" type="range" min="0" max="1.2" step="0.01" value="0.53" data-control-group="layout-controls" data-control-index="4">
+      </label></div>
+        </div>
+      </details>
+      <details class="control-group" open="">
+        <summary>글자별 크기 · 위치</summary>
+        <div class="control-list">
+          <div class="char-row-btns">
+            <button type="button" id="edit-toggle" class="on">캔버스에서 직접 편집: 켜짐</button>
+          </div>
+          <span class="control-help">편집을 켜면 캔버스의 글자를 클릭해 선택하고, 드래그로 이동, 마우스 휠로 크기를 바꿉니다. 방향키로 미세 이동, +/- 로 크기 조절도 됩니다. 아래 글자 버튼으로도 선택할 수 있어요.</span>
+          <div class="char-chips" id="char-chips"><div class="char-line"><button type="button" class="char-chip adj" data-key="0:0">자</button><button type="button" class="char-chip adj" data-key="0:1">신</button><button type="button" class="char-chip adj" data-key="0:2">의</button></div><div class="char-line"><button type="button" class="char-chip adj" data-key="1:0">사</button><button type="button" class="char-chip adj" data-key="1:1">소</button><button type="button" class="char-chip adj sel" data-key="1:2">한</button><button type="button" class="char-chip adj" data-key="1:4">부</button><button type="button" class="char-chip adj" data-key="1:5">분</button><button type="button" class="char-chip adj" data-key="1:6">까</button><button type="button" class="char-chip adj" data-key="1:7">지</button></div><div class="char-line"><button type="button" class="char-chip adj" data-key="2:0">돌</button><button type="button" class="char-chip adj" data-key="2:1">보</button><button type="button" class="char-chip adj" data-key="2:2">는</button><button type="button" class="char-chip adj" data-key="2:4">태</button><button type="button" class="char-chip adj" data-key="2:5">도</button><button type="button" class="char-chip adj" data-key="2:6">는</button></div><div class="char-line"><button type="button" class="char-chip adj" data-key="3:0">하</button><button type="button" class="char-chip adj" data-key="3:1">루</button><button type="button" class="char-chip adj" data-key="3:2">하</button><button type="button" class="char-chip adj" data-key="3:3">루</button><button type="button" class="char-chip adj" data-key="3:5">쌓</button><button type="button" class="char-chip adj" data-key="3:6">여</button></div><div class="char-line"><button type="button" class="char-chip adj" data-key="4:0">나</button><button type="button" class="char-chip adj" data-key="4:1">를</button><button type="button" class="char-chip adj" data-key="4:3">만</button><button type="button" class="char-chip adj" data-key="4:4">든</button><button type="button" class="char-chip adj" data-key="4:5">다</button><button type="button" class="char-chip adj" data-key="4:6">.</button></div></div>
+          <div id="char-sliders" data-disabled="false" class="control-list">
+            <div class="control-label"><span id="char-sel-label">선택: 한</span></div>
+            <label class="control-row" for="adj-size">
+              <span class="control-label">크기<output class="control-value" id="adj-size-out">0.70x</output></span>
+              <input id="adj-size" type="range" min="0.3" max="2.5" step="0.01" value="1">
+            </label>
+            <label class="control-row" for="adj-dx">
+              <span class="control-label">가로 위치<output class="control-value" id="adj-dx-out">0.01</output></span>
+              <input id="adj-dx" type="range" min="-1.5" max="1.5" step="0.01" value="0">
+            </label>
+            <label class="control-row" for="adj-dy">
+              <span class="control-label">세로 위치<output class="control-value" id="adj-dy-out">-0.94</output></span>
+              <input id="adj-dy" type="range" min="-1.5" max="1.5" step="0.01" value="0">
+            </label>
+            <div class="char-row-btns">
+              <button type="button" id="adj-reset-one">이 글자 초기화</button>
+              <button type="button" id="adj-reset-all">전체 초기화</button>
+            </div>
+          </div>
+        </div>
+      </details>
+      <details class="control-group" open="">
+        <summary>타일과 글자 조각</summary>
+        <div class="control-list" id="detail-controls"><label class="control-row" for="control-detail-controls-0">
+        <span class="control-label">글자 샘플 해상도<output class="control-value" for="control-detail-controls-0">420px</output></span>
+        <input id="control-detail-controls-0" type="range" min="300" max="640" step="20" value="500" data-control-group="detail-controls" data-control-index="0">
+      </label><label class="control-row" for="control-detail-controls-1">
+        <span class="control-label">글자 채움 크기<output class="control-value" for="control-detail-controls-1">0.69x</output></span>
+        <input id="control-detail-controls-1" type="range" min="0.5" max="0.9" step="0.01" value="0.69" data-control-group="detail-controls" data-control-index="1">
+      </label><label class="control-row" for="control-detail-controls-2">
+        <span class="control-label">조각 밀도<output class="control-value" for="control-detail-controls-2">1.05x</output></span>
+        <input id="control-detail-controls-2" type="range" min="0.55" max="1.6" step="0.05" value="0.95" data-control-group="detail-controls" data-control-index="2">
+      </label><label class="control-row" for="control-detail-controls-3">
+        <span class="control-label">조각 가장자리 여백<output class="control-value" for="control-detail-controls-3">1.90x</output></span>
+        <input id="control-detail-controls-3" type="range" min="1.3" max="2.6" step="0.05" value="1.9" data-control-group="detail-controls" data-control-index="3">
+      </label><label class="control-row" for="control-detail-controls-4">
+        <span class="control-label">내부 조각 수<output class="control-value" for="control-detail-controls-4">85</output></span>
+        <input id="control-detail-controls-4" type="range" min="50" max="200" step="5" value="110" data-control-group="detail-controls" data-control-index="4">
+      </label><label class="control-row" for="control-detail-controls-5">
+        <span class="control-label">외곽 조각 수<output class="control-value" for="control-detail-controls-5">190</output></span>
+        <input id="control-detail-controls-5" type="range" min="80" max="320" step="10" value="200" data-control-group="detail-controls" data-control-index="5">
+      </label></div>
+      </details>
+      <details class="control-group">
+        <summary>확대와 전환</summary>
+        <div class="control-list" id="motion-controls"><label class="control-row" for="control-motion-controls-0">
+        <span class="control-label">스크롤 확대 감도<output class="control-value" for="control-motion-controls-0">0.0031</output></span>
+        <input id="control-motion-controls-0" type="range" min="0.001" max="0.006" step="0.0001" value="0.0031" data-control-group="motion-controls" data-control-index="0">
+      </label><label class="control-row" for="control-motion-controls-1">
+        <span class="control-label">카메라 반응 시간<output class="control-value" for="control-motion-controls-1">240ms</output></span>
+        <input id="control-motion-controls-1" type="range" min="80" max="600" step="10" value="240" data-control-group="motion-controls" data-control-index="1">
+      </label><label class="control-row" for="control-motion-controls-2">
+        <span class="control-label">한 번 스크롤 최대량<output class="control-value" for="control-motion-controls-2">140</output></span>
+        <input id="control-motion-controls-2" type="range" min="60" max="240" step="10" value="140" data-control-group="motion-controls" data-control-index="2">
+      </label><label class="control-row" for="control-motion-controls-3">
+        <span class="control-label">타일 전환 시작<output class="control-value" for="control-motion-controls-3">50px</output></span>
+        <input id="control-motion-controls-3" type="range" min="20" max="90" step="1" value="50" data-control-group="motion-controls" data-control-index="3">
+      </label><label class="control-row" for="control-motion-controls-4">
+        <span class="control-label">타일 전환 완료<output class="control-value" for="control-motion-controls-4">100px</output></span>
+        <input id="control-motion-controls-4" type="range" min="60" max="180" step="1" value="100" data-control-group="motion-controls" data-control-index="4">
+      </label><label class="control-row" for="control-motion-controls-5">
+        <span class="control-label">미세 조각 표시 크기<output class="control-value" for="control-motion-controls-5">4.20px</output></span>
+        <input id="control-motion-controls-5" type="range" min="1" max="8" step="0.1" value="4.2" data-control-group="motion-controls" data-control-index="5">
+      </label><label class="control-row" for="control-motion-controls-6">
+        <span class="control-label">흐림 시작 크기<output class="control-value" for="control-motion-controls-6">3.00px</output></span>
+        <input id="control-motion-controls-6" type="range" min="1" max="10" step="0.5" value="3" data-control-group="motion-controls" data-control-index="6">
+      </label><label class="control-row" for="control-motion-controls-7">
+        <span class="control-label">선명해지는 크기<output class="control-value" for="control-motion-controls-7">20px</output></span>
+        <input id="control-motion-controls-7" type="range" min="8" max="32" step="1" value="20" data-control-group="motion-controls" data-control-index="7">
+      </label></div>
+      </details>
+      <details class="control-group">
+        <summary>색감과 화면</summary>
+        <div class="control-list" id="visual-controls"><label class="control-row" for="control-visual-controls-0">
+        <span class="control-label">색상 회전<output class="control-value" for="control-visual-controls-0">0°</output></span>
+        <input id="control-visual-controls-0" type="range" min="-180" max="180" step="1" value="0" data-control-group="visual-controls" data-control-index="0">
+      </label><label class="control-row" for="control-visual-controls-1">
+        <span class="control-label">채도<output class="control-value" for="control-visual-controls-1">100%</output></span>
+        <input id="control-visual-controls-1" type="range" min="0" max="180" step="1" value="100" data-control-group="visual-controls" data-control-index="1">
+      </label><label class="control-row" for="control-visual-controls-2">
+        <span class="control-label">배경 밝기<output class="control-value" for="control-visual-controls-2">0</output></span>
+        <input id="control-visual-controls-2" type="range" min="0" max="30" step="1" value="0" data-control-group="visual-controls" data-control-index="2">
+      </label><label class="control-row" for="control-visual-controls-3">
+        <span class="control-label">가장자리 어둡기<output class="control-value" for="control-visual-controls-3">0.90</output></span>
+        <input id="control-visual-controls-3" type="range" min="0" max="1.4" step="0.05" value="0.9" data-control-group="visual-controls" data-control-index="3">
+      </label><label class="control-row" for="control-visual-controls-4">
+        <span class="control-label">입자 질감<output class="control-value" for="control-visual-controls-4">0.16</output></span>
+        <input id="control-visual-controls-4" type="range" min="0" max="0.35" step="0.01" value="0.16" data-control-group="visual-controls" data-control-index="4">
+      </label></div>
+      </details>
+    </form>
+    <div class="panel-actions">
+      <button type="button" id="reset-controls">기본값</button>
+      <button type="button" id="reset-view">화면 맞춤</button>
+      <button type="button" id="save-html">새 HTML 저장</button>
+      <button type="button" id="copy-html">HTML 복사</button>
+    </div>
+    <p id="control-status" aria-live="polite"></p>
+    <a id="download-ready" hidden=""></a>
+  </aside>
+</div>
+<button id="panel-toggle" type="button" aria-expanded="true" aria-controls="control-panel">패널 숨기기</button>
+<script id="canvas-preset" type="application/json">{"version":1,"lines":["자신의","사소한 부분까지","돌보는 태도는","하루하루 쌓여","나를 만든다."],"charAdj":{"1:0":{"dx":0.27125656060489245,"dy":-0.8968252534304658,"s":0.69},"1:1":{"dx":0.09121794377633873,"dy":-0.8926154650400848,"s":0.77},"1:2":{"dx":-0.09123677813847442,"dy":-0.897954771032528,"s":0.7},"1:4":{"dx":-0.48173425615428095,"dy":-0.933029433587727,"s":0.88},"1:6":{"dx":-0.35221310001027845,"dy":-1.2856693744218322,"s":1},"1:7":{"dx":-0.3633456515315038,"dy":-1.8884642964975848,"s":1.11},"1:5":{"dx":-0.46143372102734076,"dy":-0.9959891577371767,"s":0.98},"2:6":{"dx":0.007109864837084999,"dy":-0.7214641792578886,"s":1},"4:0":{"dx":2.8995731591761738,"dy":-0.25366313823363096,"s":1},"3:0":{"dx":0.8410689449712199,"dy":-0.4088995368228998,"s":0.62},"4:1":{"dx":3,"dy":-0.2037537580943569,"s":1},"3:1":{"dx":-0.09584284902096811,"dy":0.42631123766574186,"s":0.89},"3:2":{"dx":-1.0208736846669746,"dy":1.4152017727284418,"s":1},"3:3":{"dx":-1.9613871865042614,"dy":2.635619427099393,"s":1.39},"0:0":{"dx":-0.02979594671857333,"dy":-1.0011344546587522,"s":0.9},"0:1":{"dx":0.015248789058484938,"dy":-1.0172719768218714,"s":0.9},"0:2":{"dx":0.04298661700842839,"dy":-1.0045490607976144,"s":0.9},"2:0":{"dx":0.017213356973995265,"dy":-0.6899375417566038,"s":1},"2:1":{"dx":0.024136120104841195,"dy":-0.6970941820202488,"s":1},"2:2":{"dx":-0.0007484068249563184,"dy":-0.6901246434628427,"s":1},"2:4":{"dx":-0.01959890372854353,"dy":-0.6892359103582075,"s":1},"2:5":{"dx":0.007156640263644777,"dy":-0.6982635676842425,"s":1},"3:5":{"dx":-1.1034323125449677,"dy":-0.24234348500616718,"s":1},"3:6":{"dx":-0.9817694280630075,"dy":-0.23275452256141438,"s":1},"4:3":{"dx":-0.012769691450817144,"dy":1.2396423546870177,"s":1},"4:4":{"dx":0.03681226070253879,"dy":1.2372568079324693,"s":1},"4:5":{"dx":0.1158159561619899,"dy":1.2494651942645707,"s":1},"4:6":{"dx":0.18691460453283992,"dy":1.3006375109209578,"s":1}},"tuning":{"fitWidth":0.96,"fitHeight":0.74,"lineHeight":1.42,"letterSpacing":0.92,"wordSpacing":0.55,"dotSpacing":0.46,"detailDensity":1.05,"zoomSensitivity":0.0031,"wheelMax":140,"cameraEase":240,"grain":0.16,"vignette":0.9,"hue":0,"saturation":100,"backgroundLift":0,"cull":4.2},"sample":{"raster":420,"fontRatio":0.69,"innerStep":15,"edgeStep":8,"maxEdge":190,"maxInner":85,"puff":0.6,"pad":1.9},"sampleFine":{"innerStep":9,"edgeStep":6,"maxEdge":247,"maxInner":108},"stage":{"enter0":50,"enter1":100,"cs0":4,"cs1":9},"blur":{"start":3,"end":20}}</script>
+<script>
+const presetNode = document.getElementById("canvas-preset");
+const EMBEDDED_PRESET = JSON.parse(presetNode.textContent || "{}");
+const PRESET_LINES = Array.isArray(EMBEDDED_PRESET.lines) && EMBEDDED_PRESET.lines.every((line) => typeof line === "string")
+  ? EMBEDDED_PRESET.lines
+  : null;
+let CHAR_ADJ = { ...(EMBEDDED_PRESET.charAdj || {}) }; // "줄:글자순번" -> {dx, dy, s}
+let LINES = PRESET_LINES || [
+  "자신의 사소한 부분까지",
+  "돌보는 태도는 하루하루",
+  "쌓여 나를 만든다.",
+];
+let SENTENCE = LINES.join(" ").replace(/\s+/g, "");
+const FONT = '"Apple SD Gothic Neo", "Noto Sans KR", "Nanum Gothic", sans-serif';
+
+const TUNING = {
+  fitWidth: 0.86,
+  fitHeight: 0.74,
+  lineHeight: 1.14,
+  letterSpacing: 1.03,
+  wordSpacing: 0.4,
+  dotSpacing: 0.46,
+  detailDensity: 1,
+  zoomSensitivity: 0.0031,
+  wheelMax: 140,
+  cameraEase: 240,
+  grain: 0.16,
+  vignette: 0.9,
+  hue: 0,
+  saturation: 100,
+  backgroundLift: 0,
+  cull: 4.2,
+  ...(EMBEDDED_PRESET.tuning || {}),
+};
+
+const SAMPLE = {
+  raster: 420,
+  fontRatio: 0.7,
+  innerStep: 15,
+  edgeStep: 8,
+  maxEdge: 200,
+  maxInner: 110,
+  puff: 0.6,
+  pad: 1.9,
+  ...(EMBEDDED_PRESET.sample || {}),
+};
+
+// 깊이 1 이상(박스 안으로 들어간 뒤)의 글자는 더 잘게 쪼갠 박스로 구성 -> 반짝이 단계가 보일 만큼 줌 구간이 길어짐
+const SAMPLE_F = {
+  innerStep: 9,
+  edgeStep: 6,
+  maxEdge: 260,
+  maxInner: 140,
+  ...(EMBEDDED_PRESET.sampleFine || {}),
+};
+
+// 박스 하나가 커질 때의 단계 (E = 그 박스가 화면에서 차지하는 크기 px)
+//  E < enter0           : 종이 글자 박스
+//  enter0 ~ enter1      : 박스에서 글자 속으로 들어가며 반짝이 글자로 바뀜
+//  그 뒤 ~ 자식 박스가 cs0~cs1 px가 되는 구간: 반짝이 글자 -> 자식 잡지 박스들(블러 -> 선명)
+const STAGE = { enter0: 50, enter1: 100, cs0: 4, cs1: 9, ...(EMBEDDED_PRESET.stage || {}) };
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: false });
+const hintEl = document.getElementById("hint");
+const debugEl = document.getElementById("debug");
+const showDebug = new URLSearchParams(location.search).has("debug");
+if (showDebug) debugEl.style.display = "block";
+
+const layer = document.createElement("canvas");
+const lctx = layer.getContext("2d", { alpha: true });
+
+let viewW = 1, viewH = 1, dpr = 1;
+let glyphs = Object.create(null);
+let glyphsF = Object.create(null);
+let grain, grainPattern = null;
+let vignette = null;
+let rootNodes = [];
+let focalRootIdx = 0;
+let focusNodeOverride = null;
+let focusBlendStartSize = null;
+const rebaseStack = [];
+let rebaseCandidate = null;
+let blockW = 1, blockH = 1;
+let fitS = 1, minS = 1;
+
+const cam = { x: 0, y: 0, s: 1 };
+const tgt = { x: 0, y: 0, s: 1 };
+let zoomAnchor = null;
+
+const LOD = {
+  cull: TUNING.cull,
+  crisp0: 22,
+  crisp1: 42,
+  dissolve0: 58,
+  dissolve1: 96,
+};
+
+// 모든 레벨 공통: 글자 조각이 화면에서 차지하는 크기(px)에 따라 블러 -> 정확한 조각
+// 조각이 막 나타난 작은 상태(start px 이하)는 완전 블러, 커지면서(=스크롤할수록) end px에서 완전 선명
+const BLUR = { start: 3, end: 20, ...(EMBEDDED_PRESET.blur || {}) };
+function sharpOf(px) { return smoothstep(BLUR.start, BLUR.end, px); }
+
+let hint = 1;
+let K = 1;
+const focusCandidates = [];
+let reveal = 0;
+let running = false;
+let lastTime = 0;
+let drawnNodes = 0;
+let fps = 0;
+let fpsAcc = 0;
+let fpsN = 0;
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function hash(a, b) {
+  const n = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+// ───────── 잡지 오려붙이기 스타일 글자 조각(타일) ─────────
+// bg: 종이색, fg: 글자색, f: 서체 종류
+const STYLES = [
+  { bg: "#f2ead8", fg: "#1a1a1a", f: "serif900" },
+  { bg: "#d93a2b", fg: "#f6efe0", f: "sans900" },
+  { bg: "#f3c531", fg: "#1b1b1b", f: "sans900" },
+  { bg: "#1f1f24", fg: "#f2e9d6", f: "serif700" },
+  { bg: "#f08db4", fg: "#7a1646", f: "round" },
+  { bg: "#2c8a52", fg: "#f3efe0", f: "serif900" },
+  { bg: "#2b58a8", fg: "#f6f1e2", f: "sans900" },
+  { bg: "#9ad8ec", fg: "#1d3f8f", f: "serif700" },
+  { bg: "#ee7b20", fg: "#fff4dc", f: "sans700" },
+  { bg: "#6a3f9e", fg: "#ffe9a8", f: "hand" },
+  { bg: "#d2d0c9", fg: "#222222", f: "sans400", rough: true },
+  { bg: "#f5f2ea", fg: "#c4281c", f: "serif900" },
+  { bg: "#c9b48a", fg: "#2b2218", f: "serif700", rough: true },
+];
+const COLOR_CYCLE = [4, 9, 5, 6, 7, 8, 1, 2, 3, 10, 11, 12, 0];
+function nextStyleIndex(si) {
+  const index = COLOR_CYCLE.indexOf(si);
+  return COLOR_CYCLE[(index + 1) % COLOR_CYCLE.length];
+}
+function fontFor(kind, px) {
+  const sans = '"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",sans-serif';
+  const serif = '"Noto Serif KR","Nanum Myeongjo","AppleMyungjo","Batang",serif';
+  switch (kind) {
+    case "sans900": return `900 ${px}px "Black Han Sans",${sans}`;
+    case "sans700": return `400 ${px}px "Do Hyeon",${sans}`;
+    case "sans400": return `400 ${px}px "Noto Sans KR",${sans}`;
+    case "serif900": return `900 ${px}px ${serif}`;
+    case "serif700": return `700 ${px}px ${serif}`;
+    case "hand": return `700 ${px}px "Gaegu","Jua",${sans}`;
+    case "round": return `400 ${px}px "Jua",${sans}`;
+  }
+  return `700 ${px}px ${sans}`;
+}
+async function loadTileFonts() {
+  const fams = [
+    '900 40px "Black Han Sans"', '400 40px "Do Hyeon"', '700 40px "Noto Serif KR"',
+    '900 40px "Noto Serif KR"', '700 40px "Gaegu"', '400 40px "Jua"',
+  ];
+  const job = Promise.all(fams.map((f) => document.fonts.load(f, SENTENCE).catch(() => {})));
+  await Promise.race([job, new Promise((r) => setTimeout(r, 3500))]);
+}
+
+// 조각 스프라이트: 캔버스 안에서 조각 본체는 중앙 TILE.body 비율, 나머지는 그림자/번짐 여백
+const TILE = { T: 112, body: 0.64, soft: 6 };
+const SHADES = [0, 0.14, -0.16]; // 같은 색 안에서의 밝기 변주 (같은 색 박스끼리 겹쳐도 구분되도록)
+function shade(hex, amt) {
+  const n = parseInt(hex.slice(1), 16);
+  const t = amt >= 0 ? 255 : 0, k = Math.abs(amt);
+  const ch = (v) => Math.round(v + (t - v) * k);
+  return `rgb(${ch((n >> 16) & 255)},${ch((n >> 8) & 255)},${ch(n & 255)})`;
+}
+const tileCache = new Map();
+
+function resizeCanvas(src, n) {
+  const c = document.createElement("canvas");
+  c.width = c.height = n;
+  const g = c.getContext("2d");
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = "high";
+  g.drawImage(src, 0, 0, n, n);
+  return c;
+}
+// 작은 해상도로 줄였다가 다시 키워서 경계를 번지게 함
+function blurCanvas(src, target) {
+  let cur = src, n = src.width;
+  while (n > target) { n = Math.max(target, n >> 1); cur = resizeCanvas(cur, n); }
+  while (n < 32) { n *= 2; cur = resizeCanvas(cur, n); }
+  return cur;
+}
+
+function makeTile(ch, si, v) {
+  const st = Object.assign({}, STYLES[si], { bg: shade(STYLES[si].bg, SHADES[v]) });
+  const T = TILE.T;
+  const seed = ch.codePointAt(0) * 0.37 + si * 13.1 + v * 5.7;
+  const r = (n) => hash(seed + n * 1.913, n * 7.77 + si);
+  const jit = (n, m) => (r(n) - 0.5) * m;
+  const c = document.createElement("canvas");
+  c.width = c.height = T;
+  const g = c.getContext("2d");
+  const cx = T / 2, cy = T / 2;
+  const bw = T * TILE.body * (0.9 + r(1) * 0.1);
+  const bh = T * TILE.body * (0.98 + r(2) * 0.12);
+
+  // 살짝 비뚤게 오려낸 가장자리 (모서리 4 + 변 중간 4)
+  const cj = 0.09, mj = 0.03;
+  const pts = [
+    [-bw / 2 + jit(3, bw * cj), -bh / 2 + jit(4, bh * cj)],
+    [jit(5, bw * mj), -bh / 2 + jit(6, bh * mj)],
+    [bw / 2 + jit(7, bw * cj), -bh / 2 + jit(8, bh * cj)],
+    [bw / 2 + jit(9, bw * mj), jit(10, bh * mj)],
+    [bw / 2 + jit(11, bw * cj), bh / 2 + jit(12, bh * cj)],
+    [jit(13, bw * mj), bh / 2 + jit(14, bh * mj)],
+    [-bw / 2 + jit(15, bw * cj), bh / 2 + jit(16, bh * cj)],
+    [-bw / 2 + jit(17, bw * mj), jit(18, bh * mj)],
+  ];
+  const path = () => {
+    g.beginPath();
+    pts.forEach(([x, y], i) => (i ? g.lineTo(cx + x, cy + y) : g.moveTo(cx + x, cy + y)));
+    g.closePath();
+  };
+
+  // 종이 + 그림자
+  g.save();
+  g.shadowColor = "rgba(0,0,0,0.55)";
+  g.shadowBlur = T * 0.035;
+  g.shadowOffsetY = T * 0.012;
+  g.fillStyle = st.bg;
+  path();
+  g.fill();
+  g.restore();
+
+  // 종이 질감: 은은한 명암, 잔점, 일부는 안쪽 테두리
+  g.save();
+  path();
+  g.clip();
+  const lg = g.createLinearGradient(cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2);
+  lg.addColorStop(0, "rgba(255,255,255,0.14)");
+  lg.addColorStop(1, "rgba(0,0,0,0.12)");
+  g.fillStyle = lg;
+  g.fillRect(0, 0, T, T);
+  const specks = st.rough ? 110 : 36;
+  for (let i = 0; i < specks; i++) {
+    g.fillStyle = r(100 + i * 3) > 0.5 ? "rgba(0,0,0,0.11)" : "rgba(255,255,255,0.12)";
+    g.fillRect(cx + (r(101 + i * 3) - 0.5) * bw, cy + (r(102 + i * 3) - 0.5) * bh, 1.5, 1.5);
+  }
+  if (r(20) > 0.62) {
+    g.globalAlpha = 0.55;
+    g.strokeStyle = st.fg;
+    g.lineWidth = T * 0.012;
+    g.strokeRect(cx - bw * 0.43, cy - bh * 0.43, bw * 0.86, bh * 0.86);
+  }
+  g.restore();
+
+  // 글자
+  const px = bh * 0.74;
+  g.save();
+  g.translate(cx + jit(40, bw * 0.05), cy + jit(41, bh * 0.04));
+  g.rotate(jit(42, 0.12));
+  g.font = fontFor(st.f, px);
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillStyle = st.fg;
+  g.fillText(ch, 0, px * 0.04);
+  g.restore();
+
+  // 작은 크기에서 쓰는 축소본(밉맵) + 번진 버전
+  return {
+    L0: c,
+    L1: resizeCanvas(c, T >> 1),
+    L2: resizeCanvas(c, T >> 2),
+    soft: blurCanvas(c, TILE.soft),
+  };
+}
+
+function tileSprite(ch, ci) {
+  const n = STYLES.length;
+  const cc = ci < 0 ? n - 1 : ci; // 색 정보가 없으면(최상위) 마지막 스타일
+  const key = ch.charCodeAt(0) * 64 + cc;
+  let t = tileCache.get(key);
+  if (!t) {
+    const si = cc % n;
+    const v = Math.floor(cc / n) % SHADES.length;
+    t = makeTile(ch, si, v);
+    tileCache.set(key, t);
+  }
+  return t;
+}
+
+// sh: 0 = 경계가 번진 조각, 1 = 정확한 조각. size = 조각이 차지하는 칸의 크기(px)
+function drawTile(g, ch, ci, sx, sy, size, rot, alpha, sh = 1, sc = 1) {
+  if (alpha < 0.02 || size < 1.2) return;
+  const t = tileSprite(ch, ci);
+  const D = (size * sc * 1.04) / TILE.body;
+  const cr = Math.cos(rot), sr = Math.sin(rot);
+  g.setTransform(cr * dpr, sr * dpr, -sr * dpr, cr * dpr, sx * dpr, sy * dpr);
+  if (sh < 0.88) {
+    const Ds = D * 1.4;
+    g.globalAlpha = alpha * (1 - sh);
+    g.drawImage(t.soft, -Ds / 2, -Ds / 2, Ds, Ds);
+  }
+  if (sh > 0.08) {
+    g.globalAlpha = alpha * (sh >= 0.88 ? 1 : sh);
+    const img = D <= TILE.T / 4 ? t.L2 : D <= TILE.T / 2 ? t.L1 : t.L0;
+    g.drawImage(img, -D / 2, -D / 2, D, D);
+  }
+}
+
+function makeGrain() {
+  const s = 160;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const g = c.getContext("2d");
+  const img = g.createImageData(s, s);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = 220 + (Math.random() * 35) | 0;
+    img.data[i] = v;
+    img.data[i + 1] = v;
+    img.data[i + 2] = v;
+    img.data[i + 3] = (Math.random() * 42) | 0;
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+function takeEven(arr, max) {
+  if (arr.length <= max) return arr;
+  const out = [];
+  const st = arr.length / max;
+  for (let i = 0; i < max; i++) out.push(arr[(i * st) | 0]);
+  return out;
+}
+
+function buildGlyph(ch, fine) {
+  const S = fine ? Object.assign({}, SAMPLE, SAMPLE_F) : SAMPLE;
+  const N = SAMPLE.raster;
+  const fontPx = N * SAMPLE.fontRatio;
+  const edgeStep = Math.max(2, S.edgeStep / TUNING.detailDensity);
+  const innerStep = Math.max(2, S.innerStep / TUNING.detailDensity);
+  const maxEdge = Math.round(S.maxEdge * TUNING.detailDensity);
+  const maxInner = Math.round(S.maxInner * TUNING.detailDensity);
+  const c = document.createElement("canvas");
+  c.width = c.height = N;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.clearRect(0, 0, N, N);
+  g.fillStyle = "#fff";
+  g.strokeStyle = "#fff";
+  g.lineWidth = fontPx * 0.018;
+  g.lineJoin = "round";
+  g.font = `800 ${fontPx}px ${FONT}`;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  const yOff = fontPx * 0.02;
+  g.strokeText(ch, N / 2, N / 2 + yOff);
+  g.fillText(ch, N / 2, N / 2 + yOff);
+
+  const data = g.getImageData(0, 0, N, N).data;
+  const alphaAt = (x, y) => {
+    x |= 0; y |= 0;
+    if (x < 0 || y < 0 || x >= N || y >= N) return 0;
+    return data[(y * N + x) * 4 + 3];
+  };
+
+  const edges = [];
+  const inner = [];
+  const seed = ch.codePointAt(0);
+  let seq = (seed * 3) % SENTENCE.length;
+
+  function consider(x, y, wantEdge) {
+    const a = alphaAt(x, y);
+    if (a < 100) return;
+    const gx = alphaAt(x + 2, y) - alphaAt(x - 2, y);
+    const gy = alphaAt(x, y + 2) - alphaAt(x, y - 2);
+    const mag = Math.hypot(gx, gy);
+    const edge = mag > 70 && a < 250;
+    if (wantEdge !== edge) return;
+
+    const h = hash(x + seed, y);
+    const h2 = hash(y + 19, x + seed);
+    let px = x + (h - 0.5) * (wantEdge ? 2.2 : 3.2);
+    let py = y + (h2 - 0.5) * (wantEdge ? 2.2 : 3.2);
+    let blobRot = 0;
+    let ax = 0.96 + h * 0.16;
+    let ay = 0.96 + h2 * 0.16;
+
+    if (edge && mag > 1) {
+      const ox = -gx / mag;
+      const oy = -gy / mag;
+      const lobe =
+        Math.sin(px * 0.042 + seed) * Math.cos(py * 0.036) +
+        0.55 * Math.sin(px * 0.095 + py * 0.04 + 1.7);
+      const push = fontPx * (0.02 + (lobe * 0.5 + 0.5) * 0.055) * (0.65 + h * 0.7);
+      px += ox * push;
+      py += oy * push;
+      blobRot = Math.atan2(-gx, gy);
+      ax = 1.25 + h * 0.55 + Math.max(0, lobe) * 0.45;
+      ay = 0.78 + h2 * 0.28;
+    }
+
+    const spacing = (wantEdge ? edgeStep : innerStep) / fontPx;
+    let s = spacing * (edge ? 1.72 : 0.94) * (0.86 + h * 0.28);
+    let rot = edge ? blobRot * 0.28 + (h2 - 0.5) * 0.28 : (h2 - 0.5) * 0.4;
+    if (rot > Math.PI / 2) rot -= Math.PI;
+    if (rot < -Math.PI / 2) rot += Math.PI;
+
+    const point = {
+      x: (px - N / 2) / fontPx,
+      y: (py - N / 2) / fontPx,
+      s,
+      rot,
+      blobRot,
+      ax,
+      ay,
+      edge,
+      z: hash(px * 1.31 + seed, py * 0.77),
+      ch: SENTENCE[seq++ % SENTENCE.length],
+      si: (hash(y + 3, x * 2.3 + seed) * STYLES.length) | 0,
+      v: (hash(x * 0.7 + seed, y * 2.9) * SHADES.length) | 0,
+    };
+    (edge ? edges : inner).push(point);
+  }
+
+  for (let y = 4; y < N - 4; y += edgeStep) {
+    for (let x = 4; x < N - 4; x += edgeStep) consider(x, y, true);
+  }
+  for (let y = 4; y < N - 4; y += innerStep) {
+    for (let x = 4; x < N - 4; x += innerStep) consider(x, y, false);
+  }
+
+  const eK = Math.min(1.8, Math.sqrt(edges.length / Math.max(1, Math.min(edges.length, maxEdge))));
+  const iK = Math.min(1.8, Math.sqrt(inner.length / Math.max(1, Math.min(inner.length, maxInner))));
+  const points = takeEven(edges, maxEdge).concat(takeEven(inner, maxInner));
+  for (const p of points) p.s *= p.edge ? eK : iK;
+  points.sort((a, b) => a.z - b.z); // 조각이 겹치는 순서를 섞어 콜라주 느낌
+  let maxS = 0.06;
+  let sum = 0;
+  for (const p of points) {
+    maxS = Math.max(maxS, p.s);
+    sum += p.s;
+  }
+
+  const pad = SAMPLE.pad;
+
+  // 이 글자에서 가장 중앙에 위치한 내부 획 조각 1개를 최적 줌 경로 타깃으로 미리 선정 (최상위 진입 시 핑크 타일(si=4) 우선)
+  let bestChild = points[0] || null;
+  let bestScore = Infinity;
+  for (const p of points) {
+    const dist = Math.hypot(p.x, p.y);
+    const colorPenalty = (!fine && p.si !== 4) ? 10 : 0;
+    const score = dist + (p.edge ? 0.35 : 0) + colorPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestChild = p;
+    }
+  }
+
+  (fine ? glyphsF : glyphs)[ch] = {
+    fine: !!fine,
+    points,
+    bestChild,
+    maxS,
+    meanS: points.length ? sum / points.length : 0.08,
+    pad,
+  };
+}
+
+// 자식 박스 덩어리(lump)는 (글자, 부모 색) 조합별로 필요할 때 만들어 캐시한다.
+// si >= 0: 부모 색을 그대로 물려받아 자식 박스가 전부 같은 색 계열 / si < 0: 최상위(색 섞임)
+const LUMP = { px: 384, softPx: 192, cap: 96, perFrame: 6 };
+let lumpBudget = LUMP.perFrame;
+const lumpStore = new Map();
+let frameNo = 0;
+
+function buildLump(glyph, si) {
+  const n = STYLES.length;
+  const mk = (px) => {
+    const c = document.createElement("canvas");
+    c.width = c.height = px;
+    const g = c.getContext("2d");
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = "high";
+    return [c, g];
+  };
+  const [hard, gh] = mk(LUMP.px);
+  const [soft, gs] = mk(LUMP.softPx);
+  for (const p of glyph.points) {
+    const ci = (si >= 0 ? si : p.si) + n * p.v;
+    const sc = Math.sqrt(p.ax * p.ay);
+    const u = 0.5 + p.x / glyph.pad;
+    const w = 0.5 + p.y / glyph.pad;
+    const childU = p.s / glyph.pad;
+    drawTile(gh, p.ch, ci, u * LUMP.px, w * LUMP.px, childU * LUMP.px, p.rot, 0.95, 1, sc);
+    drawTile(gs, p.ch, ci, u * LUMP.softPx, w * LUMP.softPx, childU * LUMP.softPx, p.rot, 0.95, 0, sc);
+  }
+  return { hard, soft, used: frameNo };
+}
+
+function getLump(ch, glyph, si) {
+  const key = (glyph.fine ? "F" : "C") + ch + "|" + si;
+  let e = lumpStore.get(key);
+  if (!e) {
+    if (glyph.fine) {
+      if (lumpBudget <= 0) return null; // 이번 프레임엔 더 못 만듦(끊김 방지) -> 호출한 쪽에서 대체 표현
+      lumpBudget--;
+    }
+    e = buildLump(glyph, si);
+    lumpStore.set(key, e);
+    if (lumpStore.size > LUMP.cap) {
+      const old = [...lumpStore.entries()]
+        .filter(([, v]) => v.used < frameNo - 1)
+        .sort((a, b) => a[1].used - b[1].used)
+        .slice(0, 24);
+      for (const [k] of old) lumpStore.delete(k);
+    }
+  }
+  e.used = frameNo;
+  return e;
+}
+
+
+// ───────── 반짝이(글리터) ─────────
+// 박스 색마다 같은 색 반짝이 질감을 만들고, 글자 모양으로 오려서 쓴다.
+const GLCOL = ["#d8bf88", "#d93a2b", "#f1c027", "#34343e", "#e7479a", "#34a05f", "#3068c6",
+               "#62bfe3", "#f08224", "#8650c4", "#b4b3bd", "#eee8f4", "#b88a50"];
+const GLIT = { px: 256, cap: 64 };
+const glitTex = new Map();
+const glitStore = new Map();
+
+function rng(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function rgbOf(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function sparkle(g, x, y, r, rot, alpha) {
+  g.save();
+  g.translate(x, y);
+  g.rotate(rot);
+  const glow = g.createRadialGradient(0, 0, 0, 0, 0, r * 0.45);
+  glow.addColorStop(0, `rgba(255,255,255,${alpha})`);
+  glow.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = glow;
+  g.fillRect(-r, -r, r * 2, r * 2);
+  for (let k = 0; k < 2; k++) {
+    const len = k ? r * 0.6 : r;
+    const al = k ? alpha * 0.5 : alpha;
+    for (let d = 0; d < 2; d++) {
+      g.save();
+      g.rotate(k * Math.PI / 4 + d * Math.PI / 2);
+      const lg = g.createLinearGradient(-len, 0, len, 0);
+      lg.addColorStop(0, "rgba(255,255,255,0)");
+      lg.addColorStop(0.5, `rgba(255,255,255,${al})`);
+      lg.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = lg;
+      g.fillRect(-len, -0.8, len * 2, 1.6);
+      g.restore();
+    }
+  }
+  g.restore();
+}
+
+function glitterTexture(si) {
+  let t = glitTex.get(si);
+  if (t) return t;
+  const n = 256;
+  const c = document.createElement("canvas");
+  c.width = c.height = n;
+  const g = c.getContext("2d");
+  const [R, G, B] = rgbOf(GLCOL[si % GLCOL.length]);
+  const rnd = rng(si * 7919 + 101);
+  const img = g.createImageData(n, n);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const u = rnd();
+    let k = 0, to = 0;
+    if (u < 0.08) { k = 0.55 + rnd() * 0.4; to = 255; }
+    else if (u < 0.32) { k = 0.15 + rnd() * 0.35; to = 255; }
+    else if (u < 0.65) { k = rnd() * 0.5; to = 0; }
+    else { k = 0.32; to = 0; }
+    d[i] = (R + (to - R) * k) | 0;
+    d[i + 1] = (G + (to - G) * k) | 0;
+    d[i + 2] = (B + (to - B) * k) | 0;
+    d[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  g.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 18; i++) {
+    sparkle(g, rnd() * n, rnd() * n, 6 + rnd() * 14, rnd() * 0.8, 0.55 + rnd() * 0.45);
+  }
+  g.globalCompositeOperation = "source-over";
+  glitTex.set(si, c);
+  return c;
+}
+
+// 글자 모양(자식 박스들이 만드는 것과 같은 모양)을 반짝이 질감으로 채운 스프라이트
+function buildGlitter(ch, si) {
+  const P = GLIT.px;
+  const c = document.createElement("canvas");
+  c.width = c.height = P;
+  const g = c.getContext("2d");
+  const fs = P / SAMPLE.pad;
+  g.fillStyle = "#fff";
+  g.strokeStyle = "#fff";
+  g.lineWidth = fs * 0.018;
+  g.lineJoin = "round";
+  g.font = `800 ${fs}px ${FONT}`;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.strokeText(ch, P / 2, P / 2 + fs * 0.02);
+  g.fillText(ch, P / 2, P / 2 + fs * 0.02);
+  g.globalCompositeOperation = "source-in";
+  g.drawImage(glitterTexture(si), 0, 0);
+  g.globalCompositeOperation = "source-atop";
+  g.strokeStyle = "rgba(255,255,255,0.28)";
+  g.lineWidth = Math.max(1.5, fs * 0.006);
+  g.strokeText(ch, P / 2, P / 2 + fs * 0.02);
+  g.globalCompositeOperation = "source-over";
+  return { img: c, used: frameNo };
+}
+
+function getGlitter(ch, si) {
+  const key = ch + "|" + si;
+  let e = glitStore.get(key);
+  if (!e) {
+    e = buildGlitter(ch, si);
+    glitStore.set(key, e);
+    if (glitStore.size > GLIT.cap) {
+      const old = [...glitStore.entries()]
+        .filter(([, v]) => v.used < frameNo - 1)
+        .sort((a, b) => a[1].used - b[1].used)
+        .slice(0, 12);
+      for (const [k] of old) glitStore.delete(k);
+    }
+  }
+  e.used = frameNo;
+  return e;
+}
+
+function layout() {
+  const space = TUNING.wordSpacing;
+  const lineH = TUNING.lineHeight;
+  const nodes = [];
+  const widths = LINES.map((line) => {
+    let w = 0;
+    for (const ch of line) w += ch === " " ? space : ch === "." ? TUNING.dotSpacing : TUNING.letterSpacing;
+    return w;
+  });
+  blockW = Math.max(...widths);
+  blockH = (LINES.length - 1) * lineH + 1;
+  let y = -blockH / 2 + 0.5;
+  for (let li = 0; li < LINES.length; li++) {
+    let x = -widths[li] / 2;
+    let cidx = -1;
+    for (const ch of LINES[li]) {
+      cidx++;
+      if (ch === " ") {
+        x += space;
+        continue;
+      }
+      const adv = ch === "." ? TUNING.dotSpacing : TUNING.letterSpacing;
+      const key = li + ":" + cidx;
+      const adj = CHAR_ADJ[key] || { dx: 0, dy: 0, s: 1 };
+      nodes.push({ ch, key, x: x + adv / 2 + adj.dx, y: y + adj.dy, size: adj.s, rot: 0, ci: -1 });
+      x += adv;
+    }
+    y += lineH;
+  }
+  rootNodes = nodes;
+  // 전체 문장 정중앙에 가장 가까운 글자 1개를 고정 진입점으로 선택
+  let bestIdx = 0, bestD = Infinity;
+  for (let i = 0; i < nodes.length; i++) {
+    const d = Math.hypot(nodes[i].x, nodes[i].y);
+    if (d < bestD) { bestD = d; bestIdx = i; }
+  }
+  focalRootIdx = bestIdx;
+}
+
+function syncView() {
+  dpr = 1;
+  viewW = 720;
+  viewH = 1280;
+  const stage = document.getElementById("canvas-stage");
+  const fs = Math.min(stage.clientWidth / viewW, stage.clientHeight / viewH);
+  canvas.style.width = viewW * fs + "px";
+  canvas.style.height = viewH * fs + "px";
+  K = 1 / fs;
+  canvas.width = Math.round(viewW * dpr);
+  canvas.height = Math.round(viewH * dpr);
+  layer.width = canvas.width;
+  layer.height = canvas.height;
+
+  const sx = (viewW * TUNING.fitWidth) / blockW;
+  const sy = (viewH * TUNING.fitHeight) / blockH;
+  fitS = Math.min(sx, sy);
+  minS = fitS * 0.9;
+
+  LOD.dissolve1 = fitS * 0.86;
+  LOD.dissolve0 = fitS * 0.52;
+  LOD.crisp1 = Math.max(26, fitS * 0.36);
+  LOD.crisp0 = Math.max(15, Math.min(22, fitS * 0.18));
+  LOD.cull = TUNING.cull;
+
+  const vg = document.createElement("canvas");
+  vg.width = Math.max(2, (viewW / 4) | 0);
+  vg.height = Math.max(2, (viewH / 4) | 0);
+  const g = vg.getContext("2d");
+  const grd = g.createRadialGradient(
+    vg.width * 0.5, vg.height * 0.46, vg.width * 0.18,
+    vg.width * 0.5, vg.height * 0.52, vg.width * 0.78
+  );
+  grd.addColorStop(0, "rgba(0,0,0,0)");
+  grd.addColorStop(0.55, "rgba(0,0,0,0.08)");
+  grd.addColorStop(1, "rgba(0,0,0,0.62)");
+  g.fillStyle = grd;
+  g.fillRect(0, 0, vg.width, vg.height);
+  vignette = vg;
+
+  if (cam.s < minS || !Number.isFinite(cam.s)) {
+    cam.s = tgt.s = fitS;
+    cam.x = tgt.x = 0;
+    cam.y = tgt.y = 0;
+  } else {
+    tgt.s = Math.max(tgt.s, minS);
+  }
+}
+
+function depthValue() {
+  let extra = 0;
+  for (let i = 0; i < rebaseStack.length; i++) extra -= Math.log(rebaseStack[i].size);
+  return Math.log(cam.s / fitS) + extra;
+}
+
+function colors() {
+  const d = depthValue();
+  const wave = Math.sin(d * 0.62);
+  const cool = clamp(d / 5.5, 0, 1);
+  const r = 244 - cool * 10 + wave * 5;
+  const g = 244 - cool * 3 + wave * 1.5;
+  const b = 240 + cool * 12 - wave * 7;
+  const br = clamp(10 + cool * 1.2 - wave * 1.1 + TUNING.backgroundLift, 0, 255);
+  const bgc = clamp(10 + wave * 0.6 + TUNING.backgroundLift, 0, 255);
+  const bb = clamp(10 + cool * 2.4 + TUNING.backgroundLift, 0, 255);
+  return {
+    ink: `rgb(${r | 0},${g | 0},${b | 0})`,
+    bg: `rgb(${br | 0},${bgc | 0},${bb | 0})`,
+    alpha: 0.94 - cool * 0.06,
+  };
+}
+
+function worldToScreen(x, y) {
+  return [(x - cam.x) * cam.s + viewW / 2, (y - cam.y) * cam.s + viewH / 2];
+}
+
+function inView(x, y, r) {
+  const sx = (x - cam.x) * cam.s + viewW / 2;
+  const sy = (y - cam.y) * cam.s + viewH / 2;
+  const sr = r * cam.s;
+  return sx > -sr && sy > -sr && sx < viewW + sr && sy < viewH + sr;
+}
+
+function drawSprite(g, image, pad, x, y, size, rot, alpha) {
+  const [sx, sy] = worldToScreen(x, y);
+  const d = size * cam.s * pad;
+  if (d < 1 || alpha < 0.01) return;
+  const cr = Math.cos(rot), sr = Math.sin(rot);
+  g.setTransform(cr * dpr, sr * dpr, -sr * dpr, cr * dpr, sx * dpr, sy * dpr);
+  g.globalAlpha = alpha;
+  g.drawImage(image, -d / 2, -d / 2, d, d);
+}
+
+function drawSelf(g, glyph, ch, x, y, size, letterRot, puffRot, ax, ay, alpha, ci) {
+  const screen = size * cam.s;
+  const appear = smoothstep(LOD.cull, LOD.cull + 4, screen);
+  const a = alpha * appear;
+  if (a < 0.015) return;
+  const [sx, sy] = worldToScreen(x, y);
+  // 글자가 담긴 종이 조각. 작을 땐 경계가 번져 있다가 커질수록 정확한 조각이 됨
+  drawTile(g, ch, ci, sx, sy, screen, letterRot, a, sharpOf(screen), Math.sqrt(ax * ay));
+}
+
+function drawNode(g, ch, x, y, size, letterRot, puffRot, ax, ay, gen, alpha, ci = -1, isFineRoot = false) {
+  if (alpha < 0.03 || gen > 6 || (gen > 1 && drawnNodes > 1800)) return;
+  const screen = size * cam.s;
+  if (screen < LOD.cull) return;
+  if (!inView(x, y, size * 0.95)) return;
+
+  const useFine = gen > 0 || isFineRoot;
+  const glyph = (useFine ? glyphsF : glyphs)[ch];
+  if (!glyph || !glyph.points.length) return;
+
+  drawnNodes++;
+  // 무한 줌 리베이스 후보: gen === 1 중 화면 전체를 덮을 만큼 커지고 중앙에 가장 가까운 조각
+  if (gen === 1 && screen > viewH * 0.9) {
+    const sp = worldToScreen(x, y);
+    const dist = Math.hypot(sp[0] - viewW / 2, sp[1] - viewH / 2);
+    if (!rebaseCandidate || dist < rebaseCandidate.dist) {
+      rebaseCandidate = { ch, x, y, size, rot: letterRot, ci, dist };
+    }
+  }
+  // 줌 스냅 후보: 적당히 큰 박스만 등록 (성능 유지를 위해 개수 제한)
+  if (screen > 14 && screen < 360 && focusCandidates.length < 900) {
+    focusCandidates.push({ ch, x, y, size, rot: letterRot, ci, fine: useFine });
+  }
+
+  // 상위 단계의 여러 색은 유지하고, 각 색의 하위 단계는 순환 팔레트의 다음 색을 쓴다.
+  const mySi = ci >= 0 ? ci % STYLES.length : -1;
+  const childStyle = mySi >= 0 ? nextStyleIndex(mySi) : -1;
+
+  let childA, tileA, glitA;
+  if (gen === 0 && !isFineRoot) {
+    // 글자별 크기 조정(size)은 박스 전환에 영향 주지 않도록 카메라 배율(cam.s)로만 판단
+    childA = smoothstep(LOD.dissolve0, LOD.dissolve1, cam.s);
+    tileA = 1 - childA;
+    glitA = 0;
+  } else {
+    const ms = glyph.meanS;
+    const span = STAGE.enter1 - STAGE.enter0;
+    // 반짝이 글자가 먼저 또렷해지고, 종이 박스는 그 뒤에 사라져서 반투명하게 탁해 보이지 않게 함
+    const glitIn = smoothstep(STAGE.enter0, STAGE.enter0 + span * 0.6, screen);
+    const paperOut = smoothstep(STAGE.enter0 + span * 0.35, STAGE.enter1, screen);
+    childA = smoothstep(STAGE.cs0 / ms, STAGE.cs1 / ms, screen);
+    tileA = 1 - paperOut;
+    glitA = glitIn * (1 - childA);
+  }
+
+  if (tileA > 0.02) {
+    drawSelf(g, glyph, ch, x, y, size, letterRot, puffRot, ax, ay, alpha * tileA, ci);
+  }
+  if (glitA > 0.02 && mySi >= 0) {
+    const G = getGlitter(ch, mySi);
+    drawSprite(g, G.img, glyph.pad, x, y, size, letterRot, alpha * glitA);
+  }
+  if (childA < 0.02) return;
+  const maxChild = screen * glyph.maxS;
+  const liveT = smoothstep(LOD.crisp0 * 0.82, LOD.crisp0 * 1.5, maxChild);
+  if (liveT < 0.995) {
+    const sh = sharpOf(screen * glyph.meanS * 1.15);
+    const la = alpha * childA * (1 - liveT);
+    const L = getLump(ch, glyph, childStyle);
+    if (L) {
+      if (sh < 0.99) drawSprite(g, L.soft, glyph.pad, x, y, size, letterRot, la * (1 - sh));
+      if (sh > 0.01) drawSprite(g, L.hard, glyph.pad, x, y, size, letterRot, la * sh);
+    } else {
+      // 덩어리가 아직 준비되지 않았으면 반짝이 또는 기본 조각으로 즉시 표시해 빈칸 방지
+      if (childStyle >= 0) drawSprite(g, getGlitter(ch, childStyle).img, glyph.pad, x, y, size, letterRot, la);
+      else drawSelf(g, glyph, ch, x, y, size, letterRot, puffRot, ax, ay, la, ci);
+    }
+  }
+  if (liveT < 0.008) return;
+
+  const ca = alpha * childA * liveT;
+  const co = Math.cos(letterRot);
+  const si = Math.sin(letterRot);
+  for (let i = 0; i < glyph.points.length; i++) {
+    const p = glyph.points[i];
+    const cs = size * p.s;
+    if (cs * cam.s < LOD.cull * 0.85) continue;
+    const lx = p.x * size;
+    const ly = p.y * size;
+    const wx = x + lx * co - ly * si;
+    const wy = y + lx * si + ly * co;
+    if (!inView(wx, wy, cs * 0.9)) continue;
+    drawNode(
+      g, p.ch, wx, wy, cs,
+      letterRot + p.rot,
+      letterRot + p.blobRot,
+      p.ax, p.ay,
+      gen + 1, ca, (childStyle >= 0 ? childStyle : p.si) + STYLES.length * p.v,
+      useFine
+    );
+  }
+}
+
+function render() {
+  frameNo++;
+  lumpBudget = LUMP.perFrame;
+  const col = colors();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = col.bg;
+  ctx.fillRect(0, 0, viewW, viewH);
+  const glow = ctx.createRadialGradient(
+    viewW / 2, viewH / 2, 0,
+    viewW / 2, viewH / 2, Math.max(viewW, viewH) * 0.42
+  );
+  glow.addColorStop(0, "rgba(255,255,255,0.035)");
+  glow.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, viewW, viewH);
+
+  ctx.imageSmoothingEnabled = true;
+
+  drawnNodes = 0;
+  focusCandidates.length = 0;
+  rebaseCandidate = null;
+  const isRebased = rebaseStack.length > 0;
+  const baseA = col.alpha * smoothstep(0, 1, reveal);
+  for (let i = 0; i < rootNodes.length; i++) {
+    const n = rootNodes[i];
+    const glyph = (isRebased ? glyphsF : glyphs)[n.ch];
+    if (!glyph) continue;
+    drawNode(ctx, n.ch, n.x, n.y, n.size, n.rot, n.rot, 1, 1, 0, baseA, n.ci, isRebased);
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  if (vignette) {
+    ctx.globalAlpha = TUNING.vignette;
+    ctx.drawImage(vignette, 0, 0, viewW, viewH);
+    ctx.globalAlpha = 1;
+  }
+
+  if (grainPattern) {
+    ctx.globalAlpha = TUNING.grain;
+    ctx.fillStyle = grainPattern;
+    ctx.fillRect(0, 0, viewW, viewH);
+    ctx.globalAlpha = 1;
+  }
+
+  drawEditOverlay();
+
+  hintEl.style.opacity = String(hint * reveal);
+
+  if (showDebug) {
+    debugEl.textContent =
+      `scale ${(cam.s / fitS).toFixed(2)}x\n` +
+      `nodes ${drawnNodes}\n` +
+      `fps ${fps.toFixed(0)}\n` +
+      `depth ${depthValue().toFixed(2)}`;
+  }
+}
+
+
+
+function getOptimalFocus() {
+  const isRebased = rebaseStack.length > 0;
+  const rn = focusNodeOverride || rootNodes[isRebased ? 0 : focalRootIdx];
+  if (!rn) return { x: 0, y: 0, child: null };
+  const glyph = (focusNodeOverride?.fine ?? isRebased ? glyphsF : glyphs)[rn.ch];
+  if (!glyph || !glyph.bestChild) return { x: rn.x, y: rn.y, child: null };
+  const p = glyph.bestChild;
+  const co = Math.cos(rn.rot), si = Math.sin(rn.rot);
+  const lx = p.x * rn.size, ly = p.y * rn.size;
+  const wx = rn.x + lx * co - ly * si;
+  const wy = rn.y + lx * si + ly * co;
+  const mySi = rn.ci >= 0 ? rn.ci % STYLES.length : -1;
+  const childSi = mySi >= 0 ? nextStyleIndex(mySi) : p.si;
+  const child = {
+    ch: p.ch,
+    x: wx,
+    y: wy,
+    size: rn.size * p.s,
+    rot: rn.rot + p.rot,
+    ci: childSi + STYLES.length * p.v,
+  };
+  // 현재 루트 글자가 작을 때는 루트 글자 중심(rn.x, rn.y)으로, 커지면 그 안의 최적 자식 조각(wx, wy)으로 부드럽게 이어짐
+  const blendStart = focusNodeOverride && focusBlendStartSize
+    ? focusBlendStartSize * 1.1
+    : fitS * 1.1;
+  const blendEnd = focusNodeOverride && focusBlendStartSize
+    ? focusBlendStartSize * 9.4
+    : viewH * 0.45;
+  const blend = smoothstep(blendStart, blendEnd, rn.size * cam.s);
+  return {
+    x: rn.x + (wx - rn.x) * blend,
+    y: rn.y + (wy - rn.y) * blend,
+    child,
+  };
+}
+
+function checkRebase() {
+  const focus = getOptimalFocus();
+  const c = focus.child;
+  // 1) 깊이 줌인 시: 최적 자식 조각이 화면 전체(viewH * 1.35)를 완전히 덮었을 때 새 루트로 승격
+  if (c && c.size * cam.s > viewH * 1.35) {
+    rebaseStack.push({
+      rootNodes,
+      x: c.x,
+      y: c.y,
+      size: c.size,
+      focusNodeOverride,
+      focusBlendStartSize,
+    });
+    const newRoot = { ch: c.ch, x: 0, y: 0, size: 1, rot: c.rot, ci: c.ci, fine: true };
+    rootNodes = [newRoot];
+    focusNodeOverride = newRoot;
+    cam.x = (cam.x - c.x) / c.size;
+    cam.y = (cam.y - c.y) / c.size;
+    cam.s = cam.s * c.size;
+    tgt.x = (tgt.x - c.x) / c.size;
+    tgt.y = (tgt.y - c.y) / c.size;
+    tgt.s = tgt.s * c.size;
+    focusBlendStartSize = cam.s;
+    if (zoomAnchor) {
+      zoomAnchor.x = (zoomAnchor.x - c.x) / c.size;
+      zoomAnchor.y = (zoomAnchor.y - c.y) / c.size;
+    }
+    return;
+  }
+  // 2) 줌아웃 시: 루트 조각이 화면보다 작아지기 전에 이전 상위 단계로 복원
+  if (rebaseStack.length > 0 && cam.s < viewH * 1.2) {
+    const prev = rebaseStack.pop();
+    rootNodes = prev.rootNodes;
+    focusNodeOverride = prev.focusNodeOverride;
+    focusBlendStartSize = prev.focusBlendStartSize;
+    cam.x = cam.x * prev.size + prev.x;
+    cam.y = cam.y * prev.size + prev.y;
+    cam.s = cam.s / prev.size;
+    tgt.x = tgt.x * prev.size + prev.x;
+    tgt.y = tgt.y * prev.size + prev.y;
+    tgt.s = tgt.s / prev.size;
+    if (zoomAnchor) {
+      zoomAnchor.x = zoomAnchor.x * prev.size + prev.x;
+      zoomAnchor.y = zoomAnchor.y * prev.size + prev.y;
+    }
+  }
+}
+
+function tick(now) {
+  if (!running) return;
+  const dt = Math.min(48, now - lastTime || 16);
+  lastTime = now;
+  const t = 1 - Math.exp(-dt / TUNING.cameraEase);
+  cam.s = Math.exp(Math.log(cam.s) + (Math.log(tgt.s) - Math.log(cam.s)) * t);
+  if (zoomAnchor) {
+    const focus = getOptimalFocus();
+    zoomAnchor.x = focus.x;
+    zoomAnchor.y = focus.y;
+    tgt.x = focus.x - (zoomAnchor.px - viewW / 2) / tgt.s;
+    tgt.y = focus.y - (zoomAnchor.py - viewH / 2) / tgt.s;
+    cam.x = zoomAnchor.x - (zoomAnchor.px - viewW / 2) / cam.s;
+    cam.y = zoomAnchor.y - (zoomAnchor.py - viewH / 2) / cam.s;
+  } else {
+    cam.x += (tgt.x - cam.x) * t;
+    cam.y += (tgt.y - cam.y) * t;
+  }
+  reveal = Math.min(1, reveal + dt / 700);
+  if (hint > 0 && hintTarget === 0) hint = Math.max(0, hint - dt / 900);
+
+  fpsAcc += dt;
+  fpsN++;
+  if (fpsAcc > 400) {
+    fps = (fpsN * 1000) / fpsAcc;
+    fpsAcc = 0;
+    fpsN = 0;
+  }
+
+  render();
+  checkRebase();
+
+  const settled =
+    reveal >= 1 &&
+    hint === hintTarget &&
+    Math.abs(cam.x - tgt.x) < 0.0002 &&
+    Math.abs(cam.y - tgt.y) < 0.0002 &&
+    Math.abs(cam.s - tgt.s) / cam.s < 0.0004;
+  if (!settled) requestAnimationFrame(tick);
+  else running = false;
+}
+
+let hintTarget = 1;
+function wake() {
+  if (!running) {
+    running = true;
+    lastTime = performance.now();
+    requestAnimationFrame(tick);
+  }
+}
+
+function selectFocusAt(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const pointerX = (clientX - rect.left) * K;
+  const pointerY = (clientY - rect.top) * K;
+  let nearestCenter = null, centerDist = Infinity;
+  let nearestPointer = null, pointerDist = Infinity;
+  for (const candidate of focusCandidates) {
+    if (!inView(candidate.x, candidate.y, candidate.size)) continue;
+    const [x, y] = worldToScreen(candidate.x, candidate.y);
+    const toCenter = Math.hypot(x - viewW / 2, y - viewH / 2);
+    const toPointer = Math.hypot(x - pointerX, y - pointerY);
+    if (toCenter < centerDist) {
+      nearestCenter = candidate;
+      centerDist = toCenter;
+    }
+    if (toPointer < pointerDist) {
+      nearestPointer = candidate;
+      pointerDist = toPointer;
+    }
+  }
+  if (!nearestCenter) return;
+  focusNodeOverride = nearestPointer || nearestCenter;
+  focusBlendStartSize = focusNodeOverride.size * cam.s;
+}
+
+function zoomAt(px, py, factor) {
+  let ns = tgt.s * factor;
+  const curMinS = rebaseStack.length > 0 ? viewW * 0.15 : minS;
+  ns = Math.max(ns, curMinS);
+  if (factor > 1 && tgt.s > cam.s * 7) {
+    ns = tgt.s * Math.pow(factor, 0.4);
+  }
+  const focus = getOptimalFocus();
+  tgt.s = ns;
+
+  if (focusNodeOverride || rebaseStack.length > 0) {
+    const [px, py] = worldToScreen(focus.x, focus.y);
+    const ox = px - viewW / 2;
+    const oy = py - viewH / 2;
+    zoomAnchor = { x: focus.x, y: focus.y, px, py };
+    tgt.x = focus.x - ox / tgt.s;
+    tgt.y = focus.y - oy / tgt.s;
+  } else if (rebaseStack.length === 0) {
+    zoomAnchor = null;
+    const pull = smoothstep(fitS * 1.02, fitS * 2.4, tgt.s);
+    tgt.x = focus.x * pull;
+    tgt.y = focus.y * pull;
+  }
+  hintTarget = 0;
+  wake();
+}
+
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  let dy = e.deltaY;
+  if (e.deltaMode === 1) dy *= 16;
+  else if (e.deltaMode === 2) dy *= viewH;
+  dy = clamp(dy, -TUNING.wheelMax, TUNING.wheelMax);
+  const rect = canvas.getBoundingClientRect();
+  zoomAt((e.clientX - rect.left) * K, (e.clientY - rect.top) * K, Math.exp(dy * TUNING.zoomSensitivity));
+}, { passive: false });
+
+let dragging = false;
+let dragMoved = false;
+let dragX = 0, dragY = 0;
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  zoomAnchor = null;
+  tgt.x = cam.x;
+  tgt.y = cam.y;
+  tgt.s = cam.s;
+  dragging = true;
+  dragMoved = false;
+  dragX = e.clientX;
+  dragY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  const dx = (e.clientX - dragX) * K;
+  const dy = (e.clientY - dragY) * K;
+  dragX = e.clientX;
+  dragY = e.clientY;
+  if (Math.hypot(dx, dy) > 3) dragMoved = true;
+  const limX = rebaseStack.length > 0 ? 0.7 : blockW * 0.52;
+  const limY = rebaseStack.length > 0 ? 0.7 : blockH * 0.52;
+  tgt.x = clamp(tgt.x - dx / tgt.s, -limX, limX);
+  tgt.y = clamp(tgt.y - dy / tgt.s, -limY, limY);
+  cam.x = clamp(cam.x - dx / cam.s, -limX, limX);
+  cam.y = clamp(cam.y - dy / cam.s, -limY, limY);
+  hintTarget = 0;
+  wake();
+});
+function endDrag(e) {
+  if (dragging && dragMoved) {
+    render();
+    selectFocusAt(e.clientX, e.clientY);
+  }
+  dragging = false;
+  if (e && canvas.hasPointerCapture?.(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+const pointers = new Map();
+canvas.addEventListener("pointerdown", (e) => {
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+});
+canvas.addEventListener("pointerup", (e) => pointers.delete(e.pointerId));
+canvas.addEventListener("pointercancel", (e) => pointers.delete(e.pointerId));
+let pinchDist = 0;
+canvas.addEventListener("pointermove", (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size < 2) {
+    pinchDist = 0;
+    return;
+  }
+  const pts = [...pointers.values()];
+  const dx = pts[0].x - pts[1].x;
+  const dy = pts[0].y - pts[1].y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const cx = (pts[0].x + pts[1].x) / 2;
+  const cy = (pts[0].y + pts[1].y) / 2;
+  const rect = canvas.getBoundingClientRect();
+  if (pinchDist > 0) {
+    zoomAt((cx - rect.left) * K, (cy - rect.top) * K, dist / pinchDist);
+    dragging = false;
+  }
+  pinchDist = dist;
+});
+
+window.addEventListener("keydown", (e) => {
+  const step = (blockW * fitS) / cam.s * 0.06;
+  if (e.key === "ArrowLeft") tgt.x -= step / tgt.s * tgt.s;
+  else if (e.key === "ArrowRight") tgt.x += 40 / tgt.s;
+  else if (e.key === "ArrowUp") tgt.y -= 40 / tgt.s;
+  else if (e.key === "ArrowDown") tgt.y += 40 / tgt.s;
+  else if (e.key === "+" || e.key === "=") zoomAt(viewW / 2, viewH / 2, 1.18);
+  else if (e.key === "-" || e.key === "_") zoomAt(viewW / 2, viewH / 2, 1 / 1.18);
+  else return;
+  if (e.key.startsWith("Arrow")) {
+    cam.x = tgt.x;
+    cam.y = tgt.y;
+    hintTarget = 0;
+    wake();
+  }
+  e.preventDefault();
+});
+
+window.addEventListener("resize", () => {
+  syncView();
+  wake();
+});
+
+const DEFAULT_LINES = [...LINES];
+const DEFAULT_TUNING = { ...TUNING };
+const DEFAULT_SAMPLE = { ...SAMPLE };
+const DEFAULT_SAMPLE_F = { ...SAMPLE_F };
+const DEFAULT_STAGE = { ...STAGE };
+const DEFAULT_BLUR = { ...BLUR };
+const DEFAULT_LOD = { ...LOD };
+const controlStatus = document.getElementById("control-status");
+const textLines = document.getElementById("text-lines");
+const controlSets = {
+  "layout-controls": [
+    { key: "fitWidth", label: "가로 배치 크기", min: 55, max: 104, step: 1, unit: "%", factor: 0.01, action: "layout" },
+    { key: "fitHeight", label: "세로 배치 크기", min: 50, max: 95, step: 1, unit: "%", factor: 0.01, action: "layout" },
+    { key: "lineHeight", label: "줄 간격", min: 0.78, max: 1.7, step: 0.01, unit: "x", action: "layout" },
+    { key: "letterSpacing", label: "글자 간격", min: 0.65, max: 1.4, step: 0.01, unit: "x", action: "layout" },
+    { key: "wordSpacing", label: "단어 간격", min: 0, max: 1.2, step: 0.01, unit: "x", action: "layout" },
+  ],
+  "detail-controls": [
+    { object: SAMPLE, key: "raster", label: "글자 샘플 해상도", min: 300, max: 640, step: 20, unit: "px", action: "glyphs" },
+    { object: SAMPLE, key: "fontRatio", label: "글자 채움 크기", min: 0.5, max: 0.9, step: 0.01, unit: "x", action: "glyphs" },
+    { key: "detailDensity", label: "조각 밀도", min: 0.55, max: 1.6, step: 0.05, unit: "x", action: "glyphs" },
+    { object: SAMPLE, key: "pad", label: "조각 가장자리 여백", min: 1.3, max: 2.6, step: 0.05, unit: "x", action: "glyphs" },
+    { object: SAMPLE, key: "maxInner", label: "내부 조각 수", min: 50, max: 200, step: 5, unit: "", action: "glyphs" },
+    { object: SAMPLE, key: "maxEdge", label: "외곽 조각 수", min: 80, max: 320, step: 10, unit: "", action: "glyphs" },
+  ],
+  "motion-controls": [
+    { key: "zoomSensitivity", label: "스크롤 확대 감도", min: 0.001, max: 0.006, step: 0.0001, unit: "", digits: 4, action: "live" },
+    { key: "cameraEase", label: "카메라 반응 시간", min: 80, max: 600, step: 10, unit: "ms", action: "live" },
+    { key: "wheelMax", label: "한 번 스크롤 최대량", min: 60, max: 240, step: 10, unit: "", action: "live" },
+    { object: STAGE, key: "enter0", label: "타일 전환 시작", min: 20, max: 90, step: 1, unit: "px", action: "stage" },
+    { object: STAGE, key: "enter1", label: "타일 전환 완료", min: 60, max: 180, step: 1, unit: "px", action: "stage" },
+    { key: "cull", label: "미세 조각 표시 크기", min: 1, max: 8, step: 0.1, unit: "px", action: "live" },
+    { object: BLUR, key: "start", label: "흐림 시작 크기", min: 1, max: 10, step: 0.5, unit: "px", action: "blur" },
+    { object: BLUR, key: "end", label: "선명해지는 크기", min: 8, max: 32, step: 1, unit: "px", action: "blur" },
+  ],
+  "visual-controls": [
+    { key: "hue", label: "색상 회전", min: -180, max: 180, step: 1, unit: "°", action: "filter", live: true },
+    { key: "saturation", label: "채도", min: 0, max: 180, step: 1, unit: "%", action: "filter", live: true },
+    { key: "backgroundLift", label: "배경 밝기", min: 0, max: 30, step: 1, unit: "", action: "live" },
+    { key: "vignette", label: "가장자리 어둡기", min: 0, max: 1.4, step: 0.05, unit: "", action: "live", digits: 2 },
+    { key: "grain", label: "입자 질감", min: 0, max: 0.35, step: 0.01, unit: "", action: "live", digits: 2 },
+  ],
+};
+
+function settingValue(def) {
+  return (def.object || TUNING)[def.key];
+}
+
+function formatControlValue(def, value) {
+  const digits = def.digits ?? (Number.isInteger(def.step) ? 0 : 2);
+  const shown = (def.factor ? value / def.factor : value).toFixed(digits);
+  return `${shown}${def.unit}`;
+}
+
+function renderControlGroups() {
+  for (const [containerId, controls] of Object.entries(controlSets)) {
+    const container = document.getElementById(containerId);
+    container.innerHTML = controls.map((def, index) => {
+      const id = `control-${containerId}-${index}`;
+      const value = settingValue(def) / (def.factor || 1);
+      return `<label class="control-row" for="${id}">
+        <span class="control-label">${def.label}<output class="control-value" for="${id}">${formatControlValue(def, value * (def.factor || 1))}</output></span>
+        <input id="${id}" type="range" min="${def.min}" max="${def.max}" step="${def.step}" value="${value}" data-control-group="${containerId}" data-control-index="${index}">
+      </label>`;
+    }).join("");
+  }
+}
+
+function refreshControlValues() {
+  for (const [containerId, controls] of Object.entries(controlSets)) {
+    controls.forEach((def, index) => {
+      const input = document.querySelector(`[data-control-group="${containerId}"][data-control-index="${index}"]`);
+      if (!input) return;
+      const rawValue = settingValue(def);
+      input.value = rawValue / (def.factor || 1);
+      input.parentElement.querySelector("output").textContent = formatControlValue(def, rawValue);
+    });
+  }
+}
+
+function updateCanvasFilter() {
+  canvas.style.filter = `hue-rotate(${TUNING.hue}deg) saturate(${TUNING.saturation}%)`;
+}
+
+function resetViewToOverview() {
+  rebaseStack.length = 0;
+  focusNodeOverride = null;
+  focusBlendStartSize = null;
+  zoomAnchor = null;
+  layout();
+  syncView();
+  cam.x = tgt.x = 0;
+  cam.y = tgt.y = 0;
+  cam.s = tgt.s = fitS;
+  hint = hintTarget = 1;
+  reveal = 1;
+  wake();
+}
+
+async function rebuildArtwork() {
+  controlStatus.textContent = "글자 조각을 다시 만드는 중";
+  await loadTileFonts();
+  glyphs = Object.create(null);
+  glyphsF = Object.create(null);
+  lumpStore.clear();
+  glitStore.clear();
+  focusCandidates.length = 0;
+  lumpBudget = LUMP.perFrame;
+
+  const chars = new Set(SENTENCE.split(""));
+  for (const ch of chars) {
+    buildGlyph(ch, false);
+    buildGlyph(ch, true);
+    getLump(ch, glyphs[ch], -1);
+  }
+  resetViewToOverview();
+  buildCharChips();
+  controlStatus.textContent = "설정이 캔버스에 적용됐습니다.";
+}
+
+function applyControl(def, inputValue) {
+  const next = inputValue * (def.factor || 1);
+  if (def.action === "stage") {
+    if (def.key === "enter0") STAGE.enter0 = Math.min(next, STAGE.enter1 - 10);
+    else STAGE.enter1 = Math.max(next, STAGE.enter0 + 10);
+    refreshControlValues();
+  } else if (def.action === "blur") {
+    if (def.key === "start") BLUR.start = Math.min(next, BLUR.end - 1);
+    else BLUR.end = Math.max(next, BLUR.start + 1);
+    refreshControlValues();
+  } else {
+    (def.object || TUNING)[def.key] = next;
+    if (def.object === SAMPLE && def.key === "maxInner") {
+      SAMPLE_F.maxInner = Math.round(next * DEFAULT_SAMPLE_F.maxInner / DEFAULT_SAMPLE.maxInner);
+    } else if (def.object === SAMPLE && def.key === "maxEdge") {
+      SAMPLE_F.maxEdge = Math.round(next * DEFAULT_SAMPLE_F.maxEdge / DEFAULT_SAMPLE.maxEdge);
+    }
+    if (def.key === "cull") LOD.cull = next;
+  }
+
+  if (def.action === "layout") {
+    resetViewToOverview();
+  } else if (def.action === "glyphs") {
+    void rebuildArtwork().catch((error) => {
+      console.error("글자 조각 재생성 실패:", error);
+      controlStatus.textContent = "글자 조각을 다시 만들지 못했습니다.";
+    });
+  } else if (def.action === "filter") {
+    updateCanvasFilter();
+    wake();
+  } else {
+    wake();
+  }
+  controlStatus.textContent = def.action === "glyphs" ? "글자 조각을 다시 만드는 중" : "설정이 캔버스에 적용됐습니다.";
+}
+
+
+// ───────── 글자별 크기 · 위치 편집 ─────────
+let editMode = false;
+let selectedKey = null;
+let editDrag = null;
+const adjOf = (k) => CHAR_ADJ[k] || { dx: 0, dy: 0, s: 1 };
+
+function setAdj(key, patch) {
+  const a = { ...adjOf(key), ...patch };
+  a.s = clamp(a.s, 0.2, 3);
+  a.dx = clamp(a.dx, -3, 3);
+  a.dy = clamp(a.dy, -3, 3);
+  if (Math.abs(a.dx) < 1e-3 && Math.abs(a.dy) < 1e-3 && Math.abs(a.s - 1) < 1e-3) delete CHAR_ADJ[key];
+  else CHAR_ADJ[key] = a;
+  if (rebaseStack.length > 0 || Math.abs(cam.s - fitS) > 1e-3 || cam.x !== 0 || cam.y !== 0) resetViewToOverview();
+  else layout();
+  wake();
+}
+
+function buildCharChips() {
+  const box = document.getElementById("char-chips");
+  box.innerHTML = "";
+  LINES.forEach((line, li) => {
+    const row = document.createElement("div");
+    row.className = "char-line";
+    let ci = -1;
+    for (const ch of line) {
+      ci++;
+      if (ch === " ") continue;
+      const key = li + ":" + ci;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "char-chip" + (CHAR_ADJ[key] ? " adj" : "") + (key === selectedKey ? " sel" : "");
+      b.textContent = ch;
+      b.dataset.key = key;
+      b.addEventListener("click", () => selectChar(key));
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+  });
+  syncCharSliders();
+}
+
+function charOfKey(key) {
+  if (!key) return "";
+  const [li, ci] = key.split(":").map(Number);
+  return [...(LINES[li] || "")][ci] || "";
+}
+
+function syncCharSliders() {
+  const wrap = document.getElementById("char-sliders");
+  const label = document.getElementById("char-sel-label");
+  if (!selectedKey || !charOfKey(selectedKey)) {
+    wrap.dataset.disabled = "true";
+    label.textContent = "글자를 선택하세요";
+    return;
+  }
+  wrap.dataset.disabled = "false";
+  const a = adjOf(selectedKey);
+  label.textContent = `선택: ${charOfKey(selectedKey)}`;
+  document.getElementById("adj-size").value = a.s;
+  document.getElementById("adj-dx").value = a.dx;
+  document.getElementById("adj-dy").value = a.dy;
+  document.getElementById("adj-size-out").textContent = a.s.toFixed(2) + "x";
+  document.getElementById("adj-dx-out").textContent = a.dx.toFixed(2);
+  document.getElementById("adj-dy-out").textContent = a.dy.toFixed(2);
+}
+
+function refreshChipMarks() {
+  document.querySelectorAll(".char-chip").forEach((b) => {
+    b.classList.toggle("adj", !!CHAR_ADJ[b.dataset.key]);
+    b.classList.toggle("sel", b.dataset.key === selectedKey);
+  });
+}
+
+function selectChar(key) {
+  selectedKey = key;
+  refreshChipMarks();
+  syncCharSliders();
+  wake();
+}
+
+function setEditMode(on) {
+  editMode = on;
+  document.body.classList.toggle("edit-mode", on);
+  const btn = document.getElementById("edit-toggle");
+  btn.classList.toggle("on", on);
+  btn.textContent = "캔버스에서 직접 편집: " + (on ? "켜짐" : "꺼짐");
+  if (on) {
+    resetViewToOverview();
+    controlStatus.textContent = "글자를 클릭해 선택 · 드래그 이동 · 휠로 크기 조절";
+  } else {
+    editDrag = null;
+  }
+  wake();
+}
+
+function drawEditOverlay() {
+  if (!editMode) return;
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.globalAlpha = 1;
+  for (const n of rootNodes) {
+    if (!n.key) continue;
+    const [sx, sy] = worldToScreen(n.x, n.y);
+    const d = n.size * cam.s * 1.04;
+    const sel = n.key === selectedKey;
+    ctx.lineWidth = sel ? 2.5 : 1;
+    ctx.strokeStyle = sel ? "#ffd75e" : "rgba(255,255,255,0.28)";
+    ctx.setLineDash(sel ? [] : [5, 5]);
+    ctx.strokeRect(sx - d / 2, sy - d / 2, d, d);
+  }
+  ctx.restore();
+}
+
+function pickRoot(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const px = (clientX - rect.left) * K;
+  const py = (clientY - rect.top) * K;
+  let best = null, bd = Infinity;
+  for (const n of rootNodes) {
+    if (!n.key) continue;
+    const [sx, sy] = worldToScreen(n.x, n.y);
+    const half = n.size * cam.s * 0.55;
+    if (Math.abs(sx - px) > half || Math.abs(sy - py) > half) continue;
+    const d = Math.hypot(sx - px, sy - py);
+    if (d < bd) { bd = d; best = n; }
+  }
+  return best;
+}
+
+// 편집 모드에서는 기존 확대/이동 동작보다 먼저 이벤트를 가로챈다.
+window.addEventListener("pointerdown", (e) => {
+  if (!editMode || e.target !== canvas || e.button !== 0) return;
+  e.stopImmediatePropagation();
+  e.preventDefault();
+  const hit = pickRoot(e.clientX, e.clientY);
+  if (!hit) { selectedKey = null; refreshChipMarks(); syncCharSliders(); wake(); return; }
+  selectChar(hit.key);
+  editDrag = { x: e.clientX, y: e.clientY };
+  canvas.setPointerCapture(e.pointerId);
+}, true);
+window.addEventListener("pointermove", (e) => {
+  if (!editMode || e.target !== canvas) return;
+  e.stopImmediatePropagation();
+  if (!editDrag || !selectedKey) return;
+  const dx = ((e.clientX - editDrag.x) * K) / cam.s;
+  const dy = ((e.clientY - editDrag.y) * K) / cam.s;
+  editDrag.x = e.clientX;
+  editDrag.y = e.clientY;
+  const a = adjOf(selectedKey);
+  setAdj(selectedKey, { dx: a.dx + dx, dy: a.dy + dy });
+  syncCharSliders();
+}, true);
+function endEditDrag(e) {
+  if (!editMode || e.target !== canvas) return;
+  e.stopImmediatePropagation();
+  editDrag = null;
+  refreshChipMarks();
+  if (canvas.hasPointerCapture?.(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+}
+window.addEventListener("pointerup", endEditDrag, true);
+window.addEventListener("pointercancel", endEditDrag, true);
+window.addEventListener("wheel", (e) => {
+  if (!editMode || e.target !== canvas) return;
+  e.stopImmediatePropagation();
+  e.preventDefault();
+  if (!selectedKey) return;
+  const a = adjOf(selectedKey);
+  setAdj(selectedKey, { s: a.s * Math.exp(-clamp(e.deltaY, -100, 100) * 0.0015) });
+  syncCharSliders();
+  refreshChipMarks();
+}, { capture: true, passive: false });
+window.addEventListener("keydown", (e) => {
+  if (!editMode) return;
+  if (e.target.closest?.("input, textarea")) return;
+  const step = e.shiftKey ? 0.05 : 0.01;
+  const k = e.key;
+  const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "+", "=", "-", "_"];
+  if (!keys.includes(k)) return;
+  e.stopImmediatePropagation();
+  e.preventDefault();
+  if (!selectedKey) return;
+  const a = adjOf(selectedKey);
+  if (k === "ArrowLeft") setAdj(selectedKey, { dx: a.dx - step });
+  else if (k === "ArrowRight") setAdj(selectedKey, { dx: a.dx + step });
+  else if (k === "ArrowUp") setAdj(selectedKey, { dy: a.dy - step });
+  else if (k === "ArrowDown") setAdj(selectedKey, { dy: a.dy + step });
+  else if (k === "+" || k === "=") setAdj(selectedKey, { s: a.s + step * 2 });
+  else setAdj(selectedKey, { s: a.s - step * 2 });
+  syncCharSliders();
+  refreshChipMarks();
+}, true);
+
+document.getElementById("edit-toggle").addEventListener("click", () => setEditMode(!editMode));
+for (const [id, field] of [["adj-size", "s"], ["adj-dx", "dx"], ["adj-dy", "dy"]]) {
+  document.getElementById(id).addEventListener("input", (e) => {
+    if (!selectedKey) return;
+    setAdj(selectedKey, { [field]: e.target.valueAsNumber });
+    syncCharSliders();
+    refreshChipMarks();
+  });
+}
+document.getElementById("adj-reset-one").addEventListener("click", () => {
+  if (!selectedKey) return;
+  delete CHAR_ADJ[selectedKey];
+  setAdj(selectedKey, { dx: 0, dy: 0, s: 1 });
+  syncCharSliders();
+  refreshChipMarks();
+});
+document.getElementById("adj-reset-all").addEventListener("click", () => {
+  CHAR_ADJ = {};
+  resetViewToOverview();
+  refreshChipMarks();
+  syncCharSliders();
+});
+buildCharChips();
+
+renderControlGroups();
+textLines.value = LINES.join("\n");
+updateCanvasFilter();
+document.getElementById("controls-form").addEventListener("submit", (event) => event.preventDefault());
+for (const [containerId, controls] of Object.entries(controlSets)) {
+  controls.forEach((def, index) => {
+    const input = document.querySelector(`[data-control-group="${containerId}"][data-control-index="${index}"]`);
+    const output = input.parentElement.querySelector("output");
+    input.addEventListener("input", () => {
+      output.textContent = formatControlValue(def, input.valueAsNumber * (def.factor || 1));
+      if (def.live) applyControl(def, input.valueAsNumber);
+    });
+    if (!def.live) {
+      input.addEventListener("change", () => applyControl(def, input.valueAsNumber));
+    }
+  });
+}
+
+document.getElementById("apply-text").addEventListener("click", async () => {
+  const lines = textLines.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!lines.length || lines.length > 5) {
+    controlStatus.textContent = "문장은 1줄 이상, 최대 5줄까지 입력하세요.";
+    return;
+  }
+  if (JSON.stringify(lines) !== JSON.stringify(LINES)) { CHAR_ADJ = {}; selectedKey = null; }
+  LINES = lines;
+  SENTENCE = LINES.join(" ").replace(/\s+/g, "");
+  try {
+    await rebuildArtwork();
+  } catch (error) {
+    console.error("문장 적용 실패:", error);
+    controlStatus.textContent = "문장을 적용하지 못했습니다. 입력을 확인한 뒤 다시 시도하세요.";
+  }
+});
+
+document.getElementById("reset-view").addEventListener("click", () => {
+  resetViewToOverview();
+  controlStatus.textContent = "현재 설정으로 첫 화면을 맞췄습니다.";
+});
+
+document.getElementById("reset-controls").addEventListener("click", async () => {
+  Object.assign(TUNING, DEFAULT_TUNING);
+  Object.assign(SAMPLE, DEFAULT_SAMPLE);
+  Object.assign(SAMPLE_F, DEFAULT_SAMPLE_F);
+  Object.assign(STAGE, DEFAULT_STAGE);
+  Object.assign(BLUR, DEFAULT_BLUR);
+  Object.assign(LOD, DEFAULT_LOD);
+  CHAR_ADJ = {}; selectedKey = null;
+  LINES = [...DEFAULT_LINES];
+  SENTENCE = LINES.join(" ").replace(/\s+/g, "");
+  textLines.value = LINES.join("\n");
+  refreshControlValues();
+  updateCanvasFilter();
+  try {
+    await rebuildArtwork();
+  } catch (error) {
+    console.error("설정 초기화 실패:", error);
+    controlStatus.textContent = "설정을 초기화하지 못했습니다. 페이지를 새로고침해 주세요.";
+  }
+});
+
+function createExportHtml() {
+  const preset = {
+    version: 1,
+    lines: [...LINES],
+    charAdj: { ...CHAR_ADJ },
+    tuning: { ...TUNING },
+    sample: { ...SAMPLE },
+    sampleFine: { ...SAMPLE_F },
+    stage: { ...STAGE },
+    blur: { ...BLUR },
+  };
+  const safeJson = JSON.stringify(preset).replace(/[<>&]/g, (char) => ({
+    "<": "\\u003c",
+    ">": "\\u003e",
+    "&": "\\u0026",
+  })[char]);
+  const exportedDocument = document.documentElement.cloneNode(true);
+  const exportedPreset = exportedDocument.querySelector("#canvas-preset");
+  if (!exportedPreset) throw new Error("내보낼 설정 영역을 찾을 수 없습니다.");
+  exportedPreset.textContent = safeJson;
+  exportedDocument.querySelector("body")?.classList.remove("edit-mode");
+  const exportedDownloadLink = exportedDocument.querySelector("#download-ready");
+  if (exportedDownloadLink) {
+    exportedDownloadLink.hidden = true;
+    exportedDownloadLink.removeAttribute("href");
+    exportedDownloadLink.removeAttribute("download");
+    exportedDownloadLink.textContent = "";
+  }
+  const exportedStatus = exportedDocument.querySelector("#control-status");
+  if (exportedStatus) exportedStatus.textContent = "";
+  return `<!doctype html>\n${exportedDocument.outerHTML}`;
+}
+
+const downloadReady = document.getElementById("download-ready");
+let pendingExportUrl = null;
+downloadReady.addEventListener("click", () => {
+  controlStatus.textContent = "다운로드를 시작했습니다. 브라우저 다운로드 목록에서 파일을 확인하세요.";
+});
+
+document.getElementById("save-html").addEventListener("click", async () => {
+  try {
+    const blob = new Blob([createExportHtml()], { type: "text/html;charset=utf-8" });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const suggestedName = `canvas-custom-${stamp}.html`;
+    const canPickSaveLocation =
+      typeof window.showSaveFilePicker === "function" &&
+      window.isSecureContext &&
+      location.protocol !== "file:";
+
+    if (canPickSaveLocation) {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName,
+          types: [{ description: "HTML file", accept: { "text/html": [".html"] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        controlStatus.textContent = `HTML 저장 완료: ${handle.name}`;
+        return;
+      } catch (error) {
+        if (error.name === "AbortError") {
+          controlStatus.textContent = "HTML 저장을 취소했습니다.";
+          return;
+        }
+        if (error.name !== "NotAllowedError" && error.name !== "SecurityError") throw error;
+      }
+    }
+
+    if (pendingExportUrl) URL.revokeObjectURL(pendingExportUrl);
+    pendingExportUrl = URL.createObjectURL(blob);
+    downloadReady.href = pendingExportUrl;
+    downloadReady.download = suggestedName;
+    downloadReady.textContent = `${suggestedName} 다운로드`;
+    downloadReady.hidden = false;
+    controlStatus.textContent = "HTML을 준비했습니다. 아래 링크를 눌러 파일로 저장하세요.";
+  } catch (error) {
+    if (error.name === "AbortError") {
+      controlStatus.textContent = "HTML 저장을 취소했습니다.";
+      return;
+    }
+    console.error("새 HTML 저장 실패:", error);
+    controlStatus.textContent = "새 HTML을 저장하지 못했습니다. 다시 시도해 주세요.";
+  }
+});
+
+document.getElementById("copy-html").addEventListener("click", async () => {
+  const text = createExportHtml();
+  try {
+    await navigator.clipboard.writeText(text);
+    controlStatus.textContent = "HTML 코드를 복사했습니다. 메모장 등에 붙여넣고 .html로 저장하세요.";
+  } catch (err) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e2) {}
+    ta.remove();
+    controlStatus.textContent = ok ? "HTML 코드를 복사했습니다. 메모장 등에 붙여넣고 .html로 저장하세요." : "복사에 실패했습니다. 파일을 브라우저에서 직접 열어 저장하세요.";
+  }
+});
+
+const panelToggle = document.getElementById("panel-toggle");
+const controlPanel = document.getElementById("control-panel");
+panelToggle.addEventListener("click", () => {
+  const closed = document.body.classList.toggle("panel-closed");
+  panelToggle.setAttribute("aria-expanded", String(!closed));
+  panelToggle.textContent = closed ? "패널 열기" : "패널 숨기기";
+  controlPanel.inert = closed;
+  setTimeout(() => {
+    syncView();
+    wake();
+  }, 200);
+});
+
+async function main() {
+  grain = makeGrain(); grainPattern = ctx.createPattern(grain, 'repeat');
+  try {
+    await document.fonts.load(`800 80px ${FONT}`);
+    await document.fonts.ready;
+  } catch (err) { /* system fallback */ }
+  await loadTileFonts();
+  const chars = new Set(SENTENCE.split(""));
+  chars.forEach((c) => {
+    buildGlyph(c, false);
+    buildGlyph(c, true);
+    getLump(c, glyphs[c], -1);
+  });
+  for (let si = 0; si < STYLES.length; si++) glitterTexture(si);
+  layout();
+  syncView();
+  cam.s = tgt.s = fitS;
+  cam.x = tgt.x = 0;
+  cam.y = tgt.y = 0;
+  wake();
+}
+
+main();
+</script>
+
+
+</body></html>
